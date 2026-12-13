@@ -39,11 +39,11 @@
 
 | 对话功能介绍 | 查询当天活动 |
 | :---: | :---: |
-| [![在 DeepSeek Harness 对话中介绍校园插件能办的事](docs/campus-chat-overview.png)](docs/campus-chat-overview.png) | [![询问今天上午有什么活动：对话汇总已报名二课的时间、地点和提醒](docs/campus-chat-today.png)](docs/campus-chat-today.png) |
+| [![在 DeepSeek Harness 对话中介绍校园插件能办的事](docs/images/campus-chat-overview.png)](docs/images/campus-chat-overview.png) | [![询问今天上午有什么活动：对话汇总已报名二课的时间、地点和提醒](docs/images/campus-chat-today.png)](docs/images/campus-chat-today.png) |
 | **二课报名与取消** | **日程（Demo 数据）** |
-| [![二课对话结果：大研宣介会第一场报名成功，第二场已取消](docs/campus-chat-youth.png)](docs/campus-chat-youth.png) | [![校园周历演示：虚构课程、叠课、示例待办及截止时间，不含个人课表和真实作业](docs/campus-schedule-redacted.png)](docs/campus-schedule-redacted.png) |
+| [![二课对话结果：大研宣介会第一场报名成功，第二场已取消](docs/images/campus-chat-youth.png)](docs/images/campus-chat-youth.png) | [![校园周历演示：虚构课程、叠课、示例待办及截止时间，不含个人课表和真实作业](docs/images/campus-schedule-redacted.png)](docs/images/campus-schedule-redacted.png) |
 | **资讯** | **校务** |
-| [![校园资讯页：活动、通知、二课报名人数与剩余名额](docs/campus-feed.png)](docs/campus-feed.png) | [![校务页：左侧班车与个人学业，右侧近期考试，下方常用网站](docs/campus-services.png)](docs/campus-services.png) |
+| [![校园资讯页：活动、通知、二课报名人数与剩余名额](docs/images/campus-feed.png)](docs/images/campus-feed.png) | [![校务页：左侧班车与个人学业，右侧近期考试，下方常用网站](docs/images/campus-services.png)](docs/images/campus-services.png) |
 
 ## 安装与卸载
 

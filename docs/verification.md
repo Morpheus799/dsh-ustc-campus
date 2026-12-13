@@ -82,11 +82,11 @@
 - **隔离桌面实测**：未登录提示与独立浏览器拉起正常；Qwen4-Max 实测触发 `campus_public_search`（LUG 活动）与 `school_timetable_status`。
 - 根据视觉评审建议优化了主入口可见度、状态反馈及空状态展示。
 
-![桌面校园页显示等候登录；无账号信息](./campus-login-011.png)
+![桌面校园页显示等候登录；无账号信息](./images/campus-login-011.png)
 
 # v0.1.0 验证记录（Windows）
 
 - 离线测试 48 项、`npm run smoke:upstreams`、`npm pack --dry-run --json` 通过。
 - 在 DeepSeek Harness Desktop 0.2.2-rc.5 与词元工坊桌面 0.2.205 验证了本地 ICS 导入（含重复规则 `EXDATE`/`RDATE`/`RANGE=THISANDFUTURE` 处理）、LUG 活动收藏及也西书架 `001046` 查询。
 
-![原版宿主中的校园页面；图为合成课表与考试](./campus-desktop.png)
+![原版宿主中的校园页面；图为合成课表与考试](./images/campus-desktop.png)
