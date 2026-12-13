@@ -17,7 +17,10 @@
 
 ## 账号与数据
 
-- **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 Windows 凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
+- **浏览器安装**：只有学号登录页在缺少浏览器时提供下载操作。Host 检查缺失状态和显式确认后才调用安装；不要把它注册为 MCP 工具。恢复登录和打开验证窗口共用浏览器选择逻辑。
+- **凭据与退出**：凭据服务不可用时仍允许手动登录；退出时分别报告凭据和 Cookie 的清理结果。不要把服务故障当成凭据已删除。
+
+- **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 系统凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
 - **Blackboard 会话**：业务调用需要时才从 Blackboard 官方入口恢复登录，兼容校外访问验证跳转。复用有效会话，不在后台保活；普通 Blackboard 过期不改写教务连接状态。`bb-login` 只由桌面打开本人验证窗口；独立窗口重新核实教务账号归属后才交回会话。
 - **Blackboard 课程范围**：本学期作业按教务选课名单筛课程，历史学期课程不混入；名单或学期未识别时结果标为未核对完整，不猜测本学期课程。
 - **Blackboard 作业提交**：[bb.mjs](../src/bb.mjs) 的 `createBb` 接收 `accountKey`（Host 传 `school.feedAccountKey`）。提交只有两条路径，都不冻结附件、不落盘附件副本、不留提交回执，提交后也不再做二次确认：`ctx.ustcBb.request({ courseId, contentId })` 返回 `{ id, assignment: { courseId, contentId, title, reviewUrl }, state: 'awaiting_materials', message }`，供校园页手动选附件；`submitDirect`（给完整绝对路径）与校园页表单都直接提交，返回 `{ state, message, assignment }`，`state` 为 `submitted`、`uncertain` 或 `stopped_before_write`，不得带文件路径、附件详情或回执。超时等结果不明时为 `uncertain`，只能说明结果不明，不能据此判定失败；`stopped_before_write` 表示请求未发出。旧版本留在本机的附件副本不主动删除。对应 `bb.test.mjs`。
@@ -46,7 +49,7 @@
 - [skills.mjs](../src/skills.mjs) 经 [tools.mjs](../src/tools.mjs) 在 `skills` 服务可用时注册四个内嵌技能，卸载由宿主回收。制度目录只作路由，正文从校方读取；服务导航只提供入口。帮助和排障按安装版本的 Git 标签读取[功能指南](campus-capabilities.md)与[排障问答](troubleshooting.md)，本地保留只读与确认边界。验收时用日常 DSH 的新会话核对技能选择、原文链接和工具轨迹。
 - MCP 注册使用 `toolLoading: 'on-demand'`。支持的宿主将描述第一行列入目录，参数细节放到后续行；不另写旧版加载器，也不把原生工具放入 MCP。
 
-1. [mcp.mjs](../src/mcp.mjs) 注册 stdio 工具；[mcp-host.mjs](../src/mcp-host.mjs) 通过本地 IPC 将明确列出的操作交给 Host。MCP 子进程的公开数据目录与 Host 分开，不访问学校浏览器或 Windows 凭据。不要把登录凭据、Cookie 或原始上游响应送进工具结果。
+1. [mcp.mjs](../src/mcp.mjs) 注册 stdio 工具；[mcp-host.mjs](../src/mcp-host.mjs) 通过本地 IPC 将明确列出的操作交给 Host。MCP 子进程的公开数据目录与 Host 分开，不访问学校浏览器或 系统凭据。不要把登录凭据、Cookie 或原始上游响应送进工具结果。
 2. 对话中的西区／高新预约、高新取消预约和二课报名／取消先准备草稿，再由 [tools.mjs](../src/tools.mjs) 通过 [approval.mjs](../src/approval.mjs) 发起主对话确认。校园页二课入口复用同一套资格校验与结果核对，但在自己的确认界面提交，不接收对话草稿。**Blackboard 有两条路径，都直接提交、不再在对话里确认**：用户给出本机文件完整绝对路径时走 `bb_submit_assignment`（相对路径直接拒绝）；手动选附件时走 `bb_request_submission` 取得链接，在校园页选好文件后直接点击提交。两条路径都不冻结附件、不留附件副本、不产生回执，也没有事后二次确认；结果只给 `submitted` / `uncertain` / `stopped_before_write` 与 `message`、`assignment`。
 3. 写入结果应区分已核实、待核实和未提交；保留官方复查入口或可定位的本地深链。待核实时查状态，不自动重发写请求。校方写入、核实和本地同步是不同步骤。Blackboard 提交没有回执：`uncertain` 只能说明结果不明，不能据此判定失败，核对以 Blackboard 官方记录为准。
 4. 规划查询由 [planning.mjs](../src/planning.mjs) 的 `queries` 驱动：MCP 仅在 `CAMPUS_MCP_PLANNER=1`（Host 具备 `campus_agenda` 处理器）时注册，Host 端在 `mcp-host.mjs` 按工具名逐个挂处理器，带日期区间的先过 `boundedRange`（含首尾最多 31 天），IPC 超时放宽到批量档。结果须带 `state`、`complete` 和各来源的读取情况，`sources` 末尾固定列出本地日历 `{ name: '本地日历', complete, fetchedAt: null }`，本地有截断或告警时 `complete` 为 `false`；只读，不报名、不提交。

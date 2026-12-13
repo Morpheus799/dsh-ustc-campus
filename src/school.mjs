@@ -1,16 +1,22 @@
 import { load } from 'cheerio';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { makeFault } from './faults.mjs';
+import {
+  classifyBrowserLaunchError,
+  installManagedChromium,
+  LaunchError,
+  launchBrowser,
+  SCHOOL_BROWSERS_DIR
+} from './school-browser.mjs';
 import { parseStudentInfoPage } from './campus-identity.mjs';
 
 /**
  * Isolated USTC academic-system session.
  *
  * The everyday browser is never read: the user authenticates in a persistent
- * Chrome/Edge profile created inside the campus data directory, or the Host
+ * Chromium profile created inside the campus data directory, or the Host
  * supplies a vault and this module submits exactly that explicit credential to
  * the school's normal CAS form.  Only the school's registrable domain
  * (`ustc.edu.cn`, eTLD+1) is accepted for top-level navigation, and
@@ -126,13 +132,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CLOCK_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
-class LaunchError extends Error {
-  constructor(reason = 'browser_launch_failed') {
-    super('browser unavailable');
-    this.reason = reason;
-  }
-}
-
 function officialHost(host) {
   const value = String(host ?? '').toLowerCase();
   return value === OFFICIAL_DOMAIN || value.endsWith(`.${OFFICIAL_DOMAIN}`);
@@ -212,7 +211,7 @@ function contextUsable(context) {
   }
 }
 
-function messageFor(state, reason) {
+function messageFor(state, reason, { vault = true } = {}) {
   switch (state) {
     case 'connected':
       return '已连接教务系统，可读取课表摘要。';
@@ -222,23 +221,25 @@ function messageFor(state, reason) {
       return '请在打开的独立浏览器窗口完成统一身份认证。';
     case 'expired':
       if (reason === 'credentials') return '学校未接受已保存的凭据，请核对账号或密码。';
-      if (reason === 'mfa') return '学校要求二次验证。请主动选择「在学校网页手动登录」。';
+      if (reason === 'mfa') return '学校要求二次验证。请主动选择「网页手动登录」。';
+      if (!vault) return '教务登录已过期。当前系统没有可用的凭据库，无法自动登录，请选择「网页手动登录」。';
       return '教务登录已过期，请重新登录。';
     case 'signed_out':
       if (reason === 'credentials') return '学校未接受已保存的凭据，请核对账号或密码。';
-      if (reason === 'mfa') return '学校要求二次验证。请主动选择「在学校网页手动登录」。';
+      if (reason === 'mfa') return '学校要求二次验证。请主动选择「网页手动登录」。';
+      if (!vault) return '尚未登录教务系统。当前系统没有可用的凭据库，无法保存账号密码，请选择「网页手动登录」。';
       return '尚未登录教务系统。保存账号密码可静默登录，也可主动选择网页登录。';
     case 'unavailable':
       switch (reason) {
         case 'browser_module_failed':
-          return '浏览器驱动组件加载失败，无法启动学校浏览器（请重启 DSH 或重新安装插件）。';
+          return '浏览器驱动组件加载失败，无法启动学校浏览器（请重启应用或重新安装插件）。';
         case 'browser_missing':
-          return '未找到可用的 Chrome 或 Edge 浏览器，无法打开官方登录页。';
+          return '未找到可用的 Chromium 内核浏览器，无法打开官方登录页。可选择下载插件专用 Chromium。';
         case 'browser_profile_locked':
-          return '学校浏览器配置目录正被旧会话占用（如刚完成热更新），请稍候重试或重启 DSH。';
+          return '学校浏览器配置目录正被另一个会话占用，请先关闭已打开的学校浏览器窗口后重试。';
         case 'browser_launch_failed':
         case 'browser':
-          return '已检测到 Chrome 或 Edge，但启动学校浏览器失败，请稍后重试或重启 DSH。';
+          return '已检测到浏览器，但启动学校浏览器失败，请稍后重试或重启应用。';
         case 'browser_page_unavailable':
           return '学校浏览器已启动，但无法打开可用页面，请稍后重试。';
         case 'closed':
@@ -319,50 +320,11 @@ function usableVault(vault) {
   return vault;
 }
 
-const BROWSER_MODULE_RE = /ERR_MODULE_NOT_FOUND|cannot find (?:module|package).*playwright/i;
-const PROFILE_LOCK_RE = /singletonlock|processsingleton|user data directory is already in use|profile appears to be in use|opening in existing browser session|already running/i;
-const BROWSER_MISSING_RE = /ENOENT|executable doesn't exist|distribution .* is not found|failed to find|no chrome or edge|not installed|cannot find .*(?:chrome|edge)/i;
+const defaultLauncher = (browsersDir) => (dir, options) => launchBrowser(options, dir, browsersDir);
 
-function classifyBrowserLaunchError(error) {
-  if (error instanceof LaunchError && error.reason) return error.reason;
-  const text = `${String(error?.code ?? '')} ${String(error?.message ?? '')}`;
-  if (BROWSER_MODULE_RE.test(text)) return 'browser_module_failed';
-  if (PROFILE_LOCK_RE.test(text)) return 'browser_profile_locked';
-  if (BROWSER_MISSING_RE.test(text)) return 'browser_missing';
-  return 'browser_launch_failed';
-}
-
-const requireBrowserDriver = createRequire(import.meta.url);
-
-async function launchChromium(options, profileDir) {
-  let chromium;
-  try {
-    // Avoid the ESM-to-CJS bridge: after DSH evicts a loaded driver, it can expose an unfinished dependency.
-    ({ chromium } = requireBrowserDriver('playwright-core'));
-  } catch {
-    throw new LaunchError('browser_module_failed');
-  }
-  if (!chromium || typeof chromium.launchPersistentContext !== 'function') throw new LaunchError('browser_module_failed');
-  const reasons = [];
-  for (const channel of ['chrome', 'msedge']) {
-    try {
-      return profileDir
-        ? await chromium.launchPersistentContext(profileDir, { ...options, channel })
-        : await chromium.launch({ ...options, channel });
-    } catch (error) {
-      reasons.push(classifyBrowserLaunchError(error));
-    }
-  }
-  if (reasons.includes('browser_profile_locked')) throw new LaunchError('browser_profile_locked');
-  if (reasons.length && reasons.every((r) => r === 'browser_missing')) throw new LaunchError('browser_missing');
-  throw new LaunchError('browser_launch_failed');
-}
-
-const defaultLauncher = (dir, options) => launchChromium(options, dir);
-
-async function launchBlackboardWindow() {
-  const browser = await launchChromium({ headless: false, timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
-    args: ['--no-first-run', '--no-default-browser-check'] });
+async function launchBlackboardWindow(browsersDir) {
+  const browser = await launchBrowser({ headless: false, timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
+    args: ['--no-first-run', '--no-default-browser-check'] }, null, browsersDir);
   try {
     const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
     return { context, close: () => browser.close() };
@@ -579,6 +541,7 @@ async function followUnifiedLogin(page, current) {
  * @param {object} options
  * @param {string} options.dir campus data directory (profile and status live here)
  * @param {Function} [options.launcher] test seam matching launchPersistentContext
+ * @param {Function} [options.browserInstaller] test seam for the explicit managed-browser download
  * @param {Function} [options.now]
  * @param {number} [options.loginTimeoutMs]
  * @param {number} [options.pollIntervalMs]
@@ -588,9 +551,10 @@ async function followUnifiedLogin(page, current) {
  */
 export function createSchool({
   dir,
-  launcher = defaultLauncher,
+  launcher = null,
   now = Date.now,
-  blackboardLauncher = launchBlackboardWindow,
+  blackboardLauncher = null,
+  browserInstaller = installManagedChromium,
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -600,12 +564,20 @@ export function createSchool({
   invalidateAccountData = () => {}
 } = {}) {
   if (typeof dir !== 'string' || !dir) throw new TypeError('dir must be a non-empty string');
-  if (typeof launcher !== 'function') throw new TypeError('launcher must be a function');
+  if (launcher != null && typeof launcher !== 'function') throw new TypeError('launcher must be a function');
+  if (blackboardLauncher != null && typeof blackboardLauncher !== 'function') {
+    throw new TypeError('blackboardLauncher must be a function');
+  }
+  if (typeof browserInstaller !== 'function') throw new TypeError('browserInstaller must be a function');
   if (vault != null && !usableVault(vault)) {
     throw new TypeError('vault must provide read, save, remove and exists');
   }
 
   const profileDir = join(dir, SCHOOL_PROFILE_DIR);
+  // A browser downloaded for this plugin never shares a machine-wide directory.
+  const browsersDir = join(dir, SCHOOL_BROWSERS_DIR);
+  const openSchoolBrowser = launcher ?? defaultLauncher(browsersDir);
+  const openBlackboardWindow = blackboardLauncher ?? (() => launchBlackboardWindow(browsersDir));
   const statusPath = join(dir, SCHOOL_STATUS_FILE);
   const courseKeyPath = join(dir, 'course-color-key');
   let courseKeySeed;
@@ -613,7 +585,6 @@ export function createSchool({
   const requestMs = Math.max(1, Math.trunc(requestTimeoutMs));
   const loginMs = Math.max(1, Math.trunc(loginTimeoutMs));
   const autoMs = Math.max(1, Math.min(loginMs, DEFAULT_AUTO_LOGIN_TIMEOUT_MS));
-  const retryDelays = Array.isArray(launchRetryDelays) ? launchRetryDelays : [500, 1000, 1500];
   const autoWaitMs = Math.max(0, Math.trunc(autoLoginWaitMs));
   const credentialsVault = usableVault(vault);
 
@@ -756,7 +727,7 @@ export function createSchool({
       count: connected ? count : null,
       scheduleAvailable: connected && typeof scheduleAvailable === 'boolean' ? scheduleAvailable : null,
       source: SCHOOL_SOURCE,
-      message: messageFor(state, reason),
+      message: messageFor(state, reason, { vault: vaultAvailable() }),
       checkedAt: iso(checkedAt),
       reason,
       ...(fault ? { fault } : {})
@@ -961,9 +932,10 @@ export function createSchool({
 
     try {
       await credentialsVault.save(credentials);
-    } catch {
-      if (!sameAccount) persist();
-      return { saved: false, available: true, enabled: false, requiresLogout: saveRequiresLogout() };
+    } catch (error) {
+      const invalid = error?.code === 'invalid-input';
+      return { saved: false, available: invalid, enabled: false, requiresLogout: saveRequiresLogout(),
+        reason: invalid ? 'invalid_input' : 'vault_unavailable' };
     }
     record = record
       ? { ...record, credentialPause: false, autoFor: null }
@@ -1037,12 +1009,12 @@ export function createSchool({
       let context;
       launching += 1;
       try {
-        context = await launcher(profileDir, launchOptions);
+        context = await openSchoolBrowser(profileDir, launchOptions);
       } catch (error) {
         if (error?.reason === 'network') throw new LaunchError('network');
         const reason = classifyBrowserLaunchError(error);
-        if (reason === 'browser_profile_locked' && attempt < retryDelays.length && !closed && !replacing && (!loggingOut || allowDuringLogout)) {
-          await sleep(retryDelays[attempt]);
+        if (reason === 'browser_profile_locked' && attempt < launchRetryDelays.length && !closed && !replacing && (!loggingOut || allowDuringLogout)) {
+          await sleep(launchRetryDelays[attempt]);
           continue;
         }
         throw new LaunchError(reason);
@@ -1784,7 +1756,7 @@ export function createSchool({
     session.task = (async () => {
       let result = 'expired';
       try {
-        session.browser = await blackboardLauncher();
+        session.browser = await openBlackboardWindow();
         if (!active()) return;
         const { context } = session.browser;
         session.page = await blackboardPage(context, requestMs);
@@ -2364,8 +2336,8 @@ export function createSchool({
 
   /**
    * Clear cookies only through this module's dedicated persistent profile.
-   * Playwright is given the isolated profile directory exclusively; no normal
-   * Chrome/Edge profile path is ever opened, read or modified.
+   * Playwright is given the isolated profile directory exclusively; no everyday
+   * browser profile path is ever opened, read or modified.
    */
   async function clearDedicatedCookies() {
     if (closed) return false;
@@ -2634,9 +2606,20 @@ export function createSchool({
     }
   }
 
+  /**
+   * Download the plugin's own Chromium.  Only ever runs on an explicit,
+   * confirmed request; resolves to `{ ok: true }` or `{ ok: false, message }`
+   * with fixed text, never a download log.
+   */
+  function installBrowser() {
+    if (closed) return Promise.resolve({ ok: false, message: '校园会话已关闭。' });
+    return browserInstaller(browsersDir);
+  }
+
   return {
     status,
     login,
+    installBrowser,
     openBlackboardLogin,
     logout,
     summary,

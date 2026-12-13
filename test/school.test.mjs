@@ -13,6 +13,7 @@ import {
   SCHOOL_STATUS_FILE
 } from '../src/school.mjs';
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
+import { SCHOOL_BROWSERS_DIR } from '../src/school-browser.mjs';
 
 const INFO_URL = 'https://jw.ustc.edu.cn/for-std/course-table/info/123456';
 const PASSPORT_URL = 'https://passport.ustc.edu.cn/login?service=https%3A%2F%2Fjw.ustc.edu.cn';
@@ -484,7 +485,7 @@ test('missing browser or launch failure is unavailable with a display message', 
   assert.equal(result.state, 'unavailable');
   assert.equal(result.reason, 'browser_missing');
   assert.equal(result.fault, undefined);
-  assert.match(result.message, /Chrome 或 Edge/);
+  assert.match(result.message, /Chromium 内核浏览器/);
   assert.equal(result.count, null);
   assert.equal((await school.status()).state, 'unavailable');
   await school.close();
@@ -2214,7 +2215,7 @@ test('readIdentity follows /for-std/student-info redirect to /info/<id> and reje
   assert.deepEqual(await badSchool.readIdentity(), { kind: 'unavailable', reason: 'incompatible' });
 });
 
-test('browser launch failures distinguish all 5 causes and retry transient profile locks', async (t) => {
+test('browser launch failures distinguish all 5 causes and allow transient profile locks to expire', async (t) => {
   const cases = [
     {
       error: Object.assign(new Error("Cannot find package 'playwright-core'"), { code: 'ERR_MODULE_NOT_FOUND' }),
@@ -2225,7 +2226,7 @@ test('browser launch failures distinguish all 5 causes and retry transient profi
     {
       error: Object.assign(new Error('executable doesn\'t exist at C:/Chrome/chrome.exe'), { code: 'ENOENT' }),
       reason: 'browser_missing',
-      messageRe: /Chrome 或 Edge/,
+      messageRe: /Chromium 内核浏览器/,
       reportable: false
     },
     {
@@ -2276,7 +2277,7 @@ test('browser launch failures distinguish all 5 causes and retry transient profi
     await school.close();
   }
 
-  // Transient profile lock succeeds after retry
+  // A previous instance may still be releasing the profile after a hot swap.
   {
     const dir = tempDir(t);
     let attempts = 0;
@@ -2296,6 +2297,57 @@ test('browser launch failures distinguish all 5 causes and retry transient profi
     assert.equal(res.state, 'pending');
     await school.close();
   }
+});
+
+test('credential write errors distinguish invalid input from a locked store without returning secrets', async t => {
+  for (const code of ['invalid-input', 'credential-manager']) {
+    const vault = { read: async () => null, exists: async () => false, remove: async () => false,
+      save: async () => { throw Object.assign(new Error('private-value'), { code }); } };
+    const school = createSchool({ dir: tempDir(t), vault });
+    t.after(() => school.close());
+    const result = await school.saveCredentials({ username: 'student', password: 'private-value' });
+    assert.equal(result.reason, code === 'invalid-input' ? 'invalid_input' : 'vault_unavailable');
+    assert.equal(result.available, code === 'invalid-input');
+    assert.doesNotMatch(JSON.stringify(result), /private-value/);
+  }
+});
+
+test('without a usable credential vault the status still offers manual web login', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher();
+  const school = createSchool({ dir, launcher });
+
+  const status = await school.status();
+  assert.equal(status.state, 'signed_out');
+  assert.match(status.message, /没有可用的凭据库/);
+  assert.match(status.message, /手动登录/);
+  assert.deepEqual(await school.credentialStatus(), { saved: false, available: false, enabled: false, requiresLogout: false });
+
+  const manual = await school.login({ manual: true });
+  assert.equal(manual.state, 'pending');
+  assert.equal(launcher.launches.length, 1);
+  await school.close();
+});
+
+test('installBrowser runs only on request, into the plugin directory, and reports safe text', async (t) => {
+  const dir = tempDir(t);
+  const calls = [];
+  const school = createSchool({
+    dir,
+    launcher: makeLauncher(),
+    browserInstaller: async (browsersDir) => {
+      calls.push(browsersDir);
+      return { ok: false, message: '浏览器下载失败，请检查网络后重试。' };
+    }
+  });
+
+  assert.deepEqual(calls, [], 'nothing is downloaded before an explicit request');
+  assert.deepEqual(await school.installBrowser(), { ok: false, message: '浏览器下载失败，请检查网络后重试。' });
+  assert.deepEqual(calls, [join(dir, SCHOOL_BROWSERS_DIR)]);
+
+  await school.close();
+  assert.deepEqual(await school.installBrowser(), { ok: false, message: '校园会话已关闭。' });
+  assert.equal(calls.length, 1, 'a closed session must not download');
 });
 
 test('withSchoolContext waits briefly for in-flight auto login while failing fast on manual or MFA login', async (t) => {

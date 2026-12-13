@@ -66,6 +66,8 @@ export function SchoolAccountDialog({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
+  const [browserInstall, setBrowserInstall] = useState(null);
+  const [cleanupPending, setCleanupPending] = useState(false);
   const [credError, setCredError] = useState('');
   const [credFault, setCredFault] = useState(null);
   const [statusBanner, setStatusBanner] = useState(null); // { tone, text, fault? }
@@ -110,7 +112,20 @@ export function SchoolAccountDialog({
     return () => controller.abort();
   }, [open, loadCredStatus]);
 
+  const installBrowser = async () => {
+    setBrowserInstall({ pending: true, message: '正在下载专用 Chromium，可关闭此窗口。' });
+    try {
+      const result = await campusApi('school-install-browser', { confirm: true });
+      setBrowserInstall(result.ok
+        ? { ok: true, message: '专用 Chromium 已安装，请重新登录。' }
+        : { message: result.message });
+    } catch {
+      setBrowserInstall({ message: '未能确认安装结果，请重新登录检查，或安装 Chrome、Edge 后重试。' });
+    }
+  };
+
   const signIn = async (manual) => {
+    if (browserInstall?.ok) setBrowserInstall(null);
     setBusy(true);
     setStatusBanner({ tone: 'info', text: '正在连接学校…' });
     try {
@@ -142,6 +157,7 @@ export function SchoolAccountDialog({
   };
 
   const recheckSummary = async () => {
+    if (browserInstall?.ok) setBrowserInstall(null);
     setBusy(true);
     setStatusBanner({ tone: 'info', text: '正在核对教务课表…' });
     try {
@@ -172,6 +188,11 @@ export function SchoolAccountDialog({
       if (res.enabled) {
         setEditing(false);
         await signIn(false);
+      } else if (res.reason === 'vault_unavailable') {
+        setPassword('');
+        setCredError('未能写入系统凭据库。请解锁后重新打开此窗口，或使用网页手动登录。');
+      } else if (res.reason === 'invalid_input') {
+        setCredError('系统凭据库无法保存此学号或密码，请检查长度和格式。');
       } else if (res.available && !res.requiresLogout) {
         setCredError('没有保存凭据，请检查学号和密码后再试。');
       }
@@ -207,6 +228,7 @@ export function SchoolAccountDialog({
       onStatusUpdate?.(res);
       onAccountChanged?.();
       setConfirmAction(null);
+      setCleanupPending(!res.credentialsRemoved || !res.cookiesCleared);
       setStatusBanner(
         res.credentialsRemoved && res.cookiesCleared
           ? { tone: 'success', text: '已清除本机保存的凭据和学校登录 Cookie。' }
@@ -220,22 +242,24 @@ export function SchoolAccountDialog({
     }
   };
 
-  const detailLine = schoolStatus?.message ?? '';
+  const browserMissing = schoolStatus?.reason === 'browser_missing';
+  const detailLine = browserMissing && browserInstall?.ok ? '' : schoolStatus?.message ?? '';
   const statusFault = faultOf(schoolStatus);
 
   const credNote = credStatus
     ? credStatus.requiresLogout
       ? '要更换保存的学号，请先退出登录。'
       : !credStatus.available
-        ? '现在无法访问 Windows 凭据管理器。'
+        ? '系统凭据服务不可用，请使用网页手动登录。'
         : credStatus.enabled
-          ? '已保存到 Windows 凭据管理器，自动登录已启用。'
+          ? '已保存到本机系统凭据库，自动登录已启用。'
           : credStatus.saved
             ? '已保存，自动登录已暂停。'
             : '尚未保存凭据。'
     : '正在读取凭据状态…';
   const showForm = credStatus?.available && !credStatus.requiresLogout && (!credStatus.saved || editing);
-  const canLogOut = ['connected', 'expired', 'pending'].includes(schoolStatus?.state) || credStatus?.requiresLogout;
+  const canLogOut = ['connected', 'expired', 'pending'].includes(schoolStatus?.state) || credStatus?.requiresLogout
+    || cleanupPending || (schoolStatus?.reason === 'logout' && !credStatus?.available);
 
   return (
     <MdDialog
@@ -246,7 +270,7 @@ export function SchoolAccountDialog({
       footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>关闭</MdButton>}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
-        学校浏览器平时在后台静默运行，仅遇到二次验证或手动登录时才弹出学校窗口。密码仅保存在本机 Windows 凭据管理器。
+        仅在二次验证或手动登录时打开学校窗口。选择自动登录后，密码由本机系统凭据库保管。
       </p>
 
       {/* Current Status Card */}
@@ -273,6 +297,19 @@ export function SchoolAccountDialog({
         {detailLine ? (
           <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', color: 'var(--md-sys-color-on-surface-variant)' }}>
             {detailLine}
+          </div>
+        ) : null}
+        {browserMissing ? (
+          <div className="uc-account-section" aria-live="polite">
+            {browserInstall && <MdStatusBanner tone={browserInstall.pending ? 'info' : browserInstall.ok ? 'success' : 'error'}>
+              {browserInstall.message}
+            </MdStatusBanner>}
+            {!browserInstall?.ok && !browserInstall?.pending ? (
+              <>
+                <span className="uc-muted">可下载数百 MB 的专用浏览器，仅供校园插件使用，不会更改默认浏览器。</span>
+                <MdButton type="button" variant="tonal" disabled={busy} onClick={installBrowser}>下载并安装专用 Chromium</MdButton>
+              </>
+            ) : null}
           </div>
         ) : null}
         {statusFault && !statusBanner ? (
@@ -389,7 +426,7 @@ export function SchoolAccountDialog({
             <div className="uc-surface-card" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
               <span style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
                 {confirmAction === 'forget'
-                  ? '确定删除本机 Windows 凭据管理器中保存的学号与密码？'
+                  ? '确定删除本机系统凭据库中保存的学号与密码？'
                   : '确定退出当前学校账号并清除登录会话？'}
               </span>
               <div className="uc-account-row">
@@ -415,7 +452,7 @@ export function SchoolAccountDialog({
               ) : null}
               {canLogOut ? (
                 <MdButton variant="text" className="uc-account-danger" disabled={busy} onClick={() => setConfirmAction('logout')}>
-                  退出登录
+                  {cleanupPending ? '重试退出登录' : '退出登录'}
                 </MdButton>
               ) : null}
             </div>

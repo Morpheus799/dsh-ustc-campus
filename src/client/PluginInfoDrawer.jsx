@@ -56,15 +56,12 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
       .then((res) => {
         if (controller.signal.aborted || !mountedRef.current) return;
         setInfo(res);
+        if (res?.selfUpdate === false) return;
         if (res?.latestCheck) setCheck(res.latestCheck);
         if (res?.updateJob) setJob(res.updateJob);
-      })
-      .catch(() => { /* ignore silent info load error */ });
-
-    campusApi('plugin-check-update', { force: false }, controller.signal)
-      .then((res) => {
-        if (controller.signal.aborted || !mountedRef.current) return;
-        setCheck(res);
+        return campusApi('plugin-check-update', { force: false }, controller.signal).then((next) => {
+          if (!controller.signal.aborted && mountedRef.current) setCheck(next);
+        });
       })
       .catch(() => { /* ignore silent update check error */ });
 
@@ -352,6 +349,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
           </div>
         ) : null}
 
+        {info?.selfUpdate === false ? <span className="uc-muted">此版本由宿主统一更新。</span> : info ? (
         <div className="uc-account-row">
           <MdButton
             variant="outlined"
@@ -380,6 +378,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
             </SafeLink>
           ) : null}
         </div>
+        ) : null}
       </div>
       <MdDialog
         open={qqOpen}

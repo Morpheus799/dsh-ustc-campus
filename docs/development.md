@@ -10,6 +10,9 @@
 
 ## 文档与发布
 
+- 通用版默认启用独立更新。集成方可在插件初始化时传入 `apply(ctx, { selfUpdate: false })`，保留版本信息但不创建更新器、不注册检查或安装操作。此为插件内部选项，不假设宿主已有对应设置。
+- 发布前将 [CHANGELOG](../CHANGELOG.md) 中的未发布项整理到新版本，按北京时间记录；已发布版本的修复递增补丁号。
+
 - README 保留功能展示、安装入口和六张图（三行两列）；展示数据用合成样例或先脱敏。
 - 多人协作的认领与署名按 [贡献记录](contributors.md) 执行。
 - 本机更新不等于推送、建 Release 或发 npm；发布只在明确要求时进行。发布包和 Release 不附校验文件。GitHub 的 [Publish to npm 工作流](../.github/workflows/publish-npm.yml) 已停用。

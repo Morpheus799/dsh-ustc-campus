@@ -20,7 +20,7 @@ import { createTrainingPlan } from './training-plan.mjs';
 import { createPlanner } from './planning.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
 import { createNotifAi } from './notifai.mjs';
-import { createUpdater } from './updater.mjs';
+import { createUpdater, readPackageInfo } from './updater.mjs';
 import { classifyError, makeFault } from './faults.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
@@ -64,7 +64,7 @@ async function readBbMaterials(request, type) {
 }
 
 export const inject = ['profileContext'];
-export function apply(ctx) {
+export function apply(ctx, config) {
   const dir = join(ctx.profileContext.dir, 'ustc-campus');
   const campus = openCampus(dir);
   const school = createSchool({ dir, vault:createSchoolVault(dir), invalidateAccountData });
@@ -88,12 +88,16 @@ export function apply(ctx) {
     mutateItem: campus.mutateItem,
     findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
   });
-  const updater = createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
+  const updater = config?.selfUpdate === false ? null : createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
   const localOps = new Map([
     ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
     ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
-    ['plugin-info', updater.info], ['plugin-check-update', updater.checkUpdate], ['plugin-apply-update', updater.applyUpdate]
+    ['plugin-info', updater?.info ?? (() => ({ ...readPackageInfo(), selfUpdate: false }))]
   ]);
+  if (updater) {
+    localOps.set('plugin-check-update', updater.checkUpdate);
+    localOps.set('plugin-apply-update', updater.applyUpdate);
+  }
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
   const trainingPlan = createTrainingPlan({
@@ -362,6 +366,11 @@ export function apply(ctx) {
     }
     if(op==='item-find') return campus.findItems(data,{includeSchool:true});
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
+    if (op === 'school-install-browser') {
+      if (data.confirm !== true) throw new CampusInputError('请先确认下载专用 Chromium');
+      if (school.status().reason !== 'browser_missing') throw new CampusInputError('请先重新核对浏览器状态');
+      return school.installBrowser();
+    }
     if(op==='school-logout') return school.logout();
     if(op==='school-login') {
       const result = await school.login({ manual: data.manual === true });

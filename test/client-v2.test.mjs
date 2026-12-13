@@ -1038,6 +1038,75 @@ test('plugin info opens a dismissible QQ group number panel before the GitHub li
   assert.equal(runner.find(tree, n => n.props?.title === 'QQ交流群')[0].props.open, false);
 });
 
+test('missing browser requires explicit download; failed downloads can be retried without credentials', async () => {
+  const r = createHookRunner();
+  const installs = [];
+  const { SchoolAccountDialog } = runBundled(await bundleClientModule('src/client/SchoolAccountDialog.jsx'), r.react, {
+    fetch: async (_, init) => {
+      const { op, data } = JSON.parse(init.body);
+      if (op === 'school-install-browser') installs.push(data);
+      const value = op === 'school-credential-status' ? { available: false }
+        : installs.length === 1 ? { ok: false, message: '下载失败' } : { ok: true };
+      return { ok: true, status: 200, json: async () => ({ value }) };
+    }
+  });
+  const props = { open: true, schoolStatus: { state: 'unavailable', reason: 'browser_missing' } };
+  r.mount(SchoolAccountDialog, props);
+  await r.flushEffects();
+  await r.settle();
+  const render = () => r.render(SchoolAccountDialog, props);
+  const buttons = () => r.find(render(), n => n.props?.onClick && r.textOf(n) === '下载并安装专用 Chromium');
+  assert.deepEqual(installs, []);
+  assert.match(r.textOf(render()), /网页手动登录/);
+  await buttons()[0].props.onClick();
+  assert.match(r.textOf(render()), /下载失败/);
+  await buttons()[0].props.onClick();
+  assert.deepEqual(installs, [{ confirm: true }, { confirm: true }]);
+  assert.equal(buttons().length, 0);
+  assert.match(r.textOf(render()), /已安装/);
+});
+
+test('account dialog offers a retry after partial logout and clears it on success', async () => {
+  const r = createHookRunner();
+  let attempts = 0;
+  const { SchoolAccountDialog } = runBundled(await bundleClientModule('src/client/SchoolAccountDialog.jsx'), r.react, {
+    fetch: async (_, init) => {
+      const value = JSON.parse(init.body).op === 'school-logout'
+        ? { state: 'signed_out', reason: 'logout', credentialsRemoved: ++attempts === 2, cookiesCleared: true }
+        : { saved: false, available: true };
+      return { ok: true, status: 200, json: async () => ({ value }) };
+    }
+  });
+  const props = { open: true, schoolStatus: { state: 'connected' }, onStatusUpdate: next => { props.schoolStatus = next; } };
+  r.mount(SchoolAccountDialog, props);
+  const button = label => r.find(r.render(SchoolAccountDialog, props), n => n.props?.onClick && r.textOf(n) === label)[0];
+  for (const label of ['退出登录', '重试退出登录']) {
+    button(label).props.onClick();
+    button('确认退出登录').props.onClick();
+    await r.settle();
+  }
+  assert.equal(button('重试退出登录'), undefined);
+  assert.equal(attempts, 2);
+});
+
+test('managed drawer never asks for a release or shows self-update controls', async () => {
+  const r = createHookRunner();
+  const ops = [];
+  const { PluginInfoDrawer } = runBundled(await bundleClientModule('src/client/PluginInfoDrawer.jsx'), r.react, {
+    fetch: async (_, init) => {
+      ops.push(JSON.parse(init.body).op);
+      return { ok: true, status: 200, json: async () => ({ value: { version: '1.0.0', selfUpdate: false } }) };
+    }
+  });
+  r.mount(PluginInfoDrawer, {});
+  await r.flushEffects();
+  await r.settle();
+  const text = r.textOf(r.render(PluginInfoDrawer, {}));
+  assert.match(text, /宿主统一更新/);
+  assert.doesNotMatch(text, /检查更新|立即更新/);
+  assert.deepEqual(ops, ['plugin-info']);
+});
+
 test('SchoolAccountDialog and PluginInfoDrawer surface reportable faults', async () => {
   const runner = createHookRunner();
 

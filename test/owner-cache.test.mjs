@@ -61,12 +61,12 @@ function setup(t) {
   return { root, dir, file: join(dir, 'school-cache.json') };
 }
 
-function host(root) {
+function host(root, config) {
   let route, close;
   const services = {};
   apply({ profileContext: { dir: root }, provide(name, value) { services[name] = value; },
     effect(callback) { close = callback(); },
-    inject(_name, callback) { callback({ connection: { fetch: { register(value) { route = value; } } } }); } });
+    inject(_name, callback) { callback({ connection: { fetch: { register(value) { route = value; } } } }); } }, config);
   return { close, services, async post(op, data, status = 200) {
     const response = await route.fetch(new Request('http://localhost/api/ustc-campus', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, data })
@@ -77,6 +77,20 @@ function host(root) {
     return status === 200 ? body.value : body.error;
   } };
 }
+
+test('managed installations retain package info but do not expose updater operations', async t => {
+  const { root } = setup(t);
+  const { post, close } = host(root, { selfUpdate: false });
+  t.after(close);
+  assert.match(await post('school-install-browser', { confirm: 'true' }, 400), /确认下载/);
+  assert.match(await post('school-install-browser', { confirm: true }, 400), /重新核对/);
+  const info = await post('plugin-info', {});
+  assert.equal(info.selfUpdate, false);
+  assert.equal(info.name, 'dsh-ustc-campus');
+  for (const op of ['plugin-check-update', 'plugin-apply-update']) {
+    assert.match(await post(op, { selfUpdate: true }, 400), /未知的校园操作/);
+  }
+});
 
 test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across school account invalidation', async t => {
   const { root, dir, file } = setup(t);
