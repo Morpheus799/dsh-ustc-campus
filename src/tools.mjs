@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { registerCampusSkills } from './skills.mjs';
 import { calendarReceiptLink } from './result-links.mjs';
 import { conversationApproval } from './approval.mjs';
 import { createIssueReporter } from './issue-report.mjs';
@@ -23,6 +24,7 @@ function stripFaultAndAttachReport(name, result) {
 const bbAuth = code => ['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED',
   'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(code);
 export function apply(ctx) {
+  ctx.inject(['skills'], registerCampusSkills);
   const campus = ctx.ustcCampus;
   function register(name, description, parameters, run) {
     ctx.tools.register(defineTool({ name, description, parameters, output: toolOutput,

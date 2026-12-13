@@ -1359,6 +1359,7 @@ export function buildMcpRegistration(pipe, dataDir) {
 
   return {
     transport: 'stdio',
+    toolLoading: 'on-demand',
     command: runtime.command,
     args: [SERVER_SCRIPT],
     env,

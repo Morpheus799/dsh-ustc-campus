@@ -911,7 +911,7 @@ function registerTools(server) {
     {
       title: '教务课表状态',
       description:
-        '查看教务课表的连接状态与已选课程数；查询具体课次请调用 school_timetable。',
+        '教务连接状态与选课数，不查具体课次。\n查看教务课表的连接状态与已选课程数；查询具体课次请调用 school_timetable。',
       inputSchema: {},
       annotations: {
         readOnlyHint: true,
@@ -935,7 +935,7 @@ function registerTools(server) {
     {
       title: '本人教务课表',
       description:
-        '查询本人官方教务课表（北京时间 YYYY-MM-DD，单次最多 31 天），返回课程名称、时间与地点。',
+        '本人教务课表：课程、时间与地点。\n查询本人官方教务课表（北京时间 YYYY-MM-DD，单次最多 31 天），返回课程名称、时间与地点。',
       inputSchema: z.strictObject({
         from: dateField('起始日期 YYYY-MM-DD'),
         through: dateField('结束日期 YYYY-MM-DD，与起始日期间隔不超过 31 天')
@@ -964,7 +964,7 @@ function registerTools(server) {
     {
       title: '查询本地日程',
       description:
-        '查询本地日历中指定日期区间的安排与已导入课表/考试（北京时间 YYYY-MM-DD，单次最多 31 天），以及未排期的待办和便笺。未登录且已在校园页导入示例时，可设 includeDemo 为 true 一并查看示例课表和待办。',
+        '本地日历、导入课表、未排期待办与便笺。\n查询本地日历中指定日期区间的安排与已导入课表/考试（北京时间 YYYY-MM-DD，单次最多 31 天），以及未排期的待办和便笺。未登录且已在校园页导入示例时，可设 includeDemo 为 true 一并查看示例课表和待办。',
       inputSchema: z.strictObject({
         from: dateField('起始日期 YYYY-MM-DD'),
         through: dateField('结束日期 YYYY-MM-DD，与起始日期间隔不超过 31 天'),
@@ -994,7 +994,7 @@ function registerTools(server) {
     {
       title: '修改本地日程',
       description:
-        '新建、修改、移除或恢复本地日程事项（仅作用于本地日历）。修改或移除前请先用 calendar_list 确认准确 ID。',
+        '新建、修改、移除或恢复本地日程。\n新建、修改、移除或恢复本地日程事项（仅作用于本地日历）。修改或移除前请先用 calendar_list 确认准确 ID。',
       inputSchema: z.strictObject({
         action: z.enum(['create', 'update', 'remove', 'restore']).describe('新建、更新、移除或恢复'),
         id: z.string().max(200).optional().describe('修改、移除或恢复时使用 calendar_list 返回的准确 ID'),
@@ -1077,37 +1077,37 @@ function registerTools(server) {
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
     addHostTool('school_grade_terms','grade-terms','查询本人教务成绩单可选的学期与修读类型。',{ });
-    addHostTool('school_grades','grade-read','查询本人官方成绩、学分与 GPA。默认返回汇总；需要逐门明细时将 includeDetails 设为 true。',{semesterId:gradeId,trainTypeId:gradeId,keyword:z.string().max(200).optional(),includeDetails:z.boolean().optional()});
+    addHostTool('school_grades','grade-read','本人教务成绩、学分与 GPA，可查逐门明细。\n查询本人官方成绩、学分与 GPA。默认返回汇总；需要逐门明细时将 includeDetails 设为 true。',{semesterId:gradeId,trainTypeId:gradeId,keyword:z.string().max(200).optional(),includeDetails:z.boolean().optional()});
   }
   if(process.env.CAMPUS_MCP_LIBRARY==='1') {
     addHostTool('library_space_categories','library-space-categories','查询西区图书馆学习空间分类。',{});
-    addHostTool('library_space_availability','library-space-availability','查询西区图书馆指定日期和分类的开放时段、预约规则及当前占用情况。',{date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),kindId:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),page:z.number().int().min(1).max(100).optional(),limit:z.number().int().min(1).max(30).optional()});
+    addHostTool('library_space_availability','library-space-availability','西区图书馆按日期和分类查开放、规则与占用。\n查询西区图书馆指定日期和分类的开放时段、预约规则及当前占用情况。',{date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),kindId:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),page:z.number().int().min(1).max(100).optional(),limit:z.number().int().min(1).max(30).optional()});
   }
   if(process.env.CAMPUS_MCP_LIBRARY_BOOKING==='1') {
     const slot=z.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
     const roomId=z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-    addHostTool('library_request_booking','library-booking-prepare','准备西区图书馆研讨室预约草稿（传入 kindId、devId、北京时间 YYYY-MM-DD HH:MM 起止、用途及同伴学号）。准备好后调用 campus_submit_library_booking 经本人确认后提交。',z.strictObject({
+    addHostTool('library_request_booking','library-booking-prepare','准备西区研讨室预约，须本人确认。\n准备西区图书馆研讨室预约草稿（传入 kindId、devId、北京时间 YYYY-MM-DD HH:MM 起止、用途及同伴学号）。准备好后调用 campus_submit_library_booking 经本人确认后提交。',z.strictObject({
       kindId:roomId,devId:roomId,begin:slot,end:slot,title:z.string().trim().min(1).max(100),participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional()
     }),false);
-    addHostTool('library_booking_status','library-booking-status','查询西区图书馆预约草稿或已提交预约的官方记录状态。',z.strictObject({planId:z.string().uuid()}));
+    addHostTool('library_booking_status','library-booking-status','西区预约草稿及提交状态。',z.strictObject({planId:z.string().uuid()}));
     addHostTool('library_my_reservations','library-booking-reservations','查询指定日期本人西区图书馆的官方预约记录。',z.strictObject({date:dateField('北京时间 YYYY-MM-DD')}));
   }
   if(process.env.CAMPUS_MCP_HS_LIBRARY==='1') {
     const posInt=z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
     const clock=z.string().regex(TIME_RE,'时间须为 HH:MM');
-    addHostTool('hs_library_categories','hs-library-categories','查询高新园区图书馆（hs.lib.ustc.edu.cn）空间分组与分区列表。',{});
-    addHostTool('hs_library_availability','hs-library-availability','查询高新园区图书馆指定分区与日期的开放规则、全天占用及可选具体时段可约情况。',{
+    addHostTool('hs_library_categories','hs-library-categories','高新图书馆空间分组与分区。\n查询高新园区图书馆（hs.lib.ustc.edu.cn）空间分组与分区列表。',{});
+    addHostTool('hs_library_availability','hs-library-availability','高新图书馆按分区查全天占用和时段可约性。\n查询高新园区图书馆指定分区与日期的开放规则、全天占用及可选具体时段可约情况。',{
       groupId:posInt.describe('分组 ID（如 1 表示学习空间）'),
       partitionId:posInt.describe('分区 ID（如 38 单人研讨室、39 小型研讨室）'),
       date:dateField('北京时间 YYYY-MM-DD'),
       startTime:clock.optional().describe('可选开始时间 HH:MM（与 endTime 成对传入以核对可约性）'),
       endTime:clock.optional().describe('可选结束时间 HH:MM（与 startTime 成对传入以核对可约性）')
     });
-    addHostTool('hs_library_my_reservations','hs-library-reservations','查询本人高新园区图书馆的历史与待生效预约记录。',{
+    addHostTool('hs_library_my_reservations','hs-library-reservations','本人高新图书馆预约与历史记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
-    addHostTool('hs_library_request_booking','hs-library-booking-prepare','准备高新园区图书馆研讨室/空间预约草稿。可直接传房间号 roomCode（如 "510B"），也可传 groupId/partitionId/resId。准备好后调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
+    addHostTool('hs_library_request_booking','hs-library-booking-prepare','按房间号或分区准备高新预约，须本人确认。\n准备高新园区图书馆研讨室/空间预约草稿。可直接传房间号 roomCode（如 "510B"），也可传 groupId/partitionId/resId。准备好后调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
       roomCode:z.string().trim().min(1).max(60).optional().describe('房间号（如 510B、501A），传入后可省略 groupId/partitionId/resId'),
       groupId:posInt.optional(),
       partitionId:posInt.optional(),
@@ -1118,49 +1118,49 @@ function registerTools(server) {
       theme:z.string().trim().max(100).optional().describe('预约用途/主题（可选）'),
       participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional().describe('需要邀请的同伴学号列表（不含本人）')
     }),false);
-    addHostTool('hs_library_request_cancel','hs-library-cancel-prepare','准备取消高新园区图书馆预约草稿（传 appointmentId，或传预约日期 date + 房间号 roomCode），随后调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
+    addHostTool('hs_library_request_cancel','hs-library-cancel-prepare','准备取消高新图书馆预约，须本人确认。\n准备取消高新园区图书馆预约草稿（传 appointmentId，或传预约日期 date + 房间号 roomCode），随后调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
       appointmentId:posInt.optional().describe('hs_library_my_reservations 返回的 appointmentId'),
       date:dateField('预约日期 YYYY-MM-DD（未传 appointmentId 时与 roomCode 配合使用）').optional(),
       roomCode:z.string().trim().min(1).max(60).optional().describe('房间号（如 510B）')
     }),false);
-    addHostTool('hs_library_booking_status','hs-library-booking-status','查询高新园区图书馆预约或取消草稿的官方核实状态。',z.strictObject({
+    addHostTool('hs_library_booking_status','hs-library-booking-status','高新预约或取消草稿及提交状态。',z.strictObject({
       planId:z.string().uuid()
     }));
   }
   if(process.env.CAMPUS_MCP_EXAMS==='1') {
     const date=z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-    addHostTool('school_exams','school-exams','查询本人教务考试安排（1–31 天）及考场信息。',{from:date,through:date});
+    addHostTool('school_exams','school-exams','本人教务考试时间与考场。',{from:date,through:date});
   }
   if(process.env.CAMPUS_MCP_TRANSIT==='1') {
     const campus=z.enum(CAMPUSES);
-    addHostTool('campus_shuttle','campus-shuttle','查询校车时刻表，覆盖校园班车（东/西/南/北）、高新园区、太湖路园区及中区就近换乘路线。未明确当天运行类型时可省略 scheduleType 同时查看工作日与节假日时刻。',{fromCampus:campus,toCampus:campus,date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),scheduleType:z.enum(['workday','holiday','工作日','节假日']).optional()},true,formatShuttleForMcp);
+    addHostTool('campus_shuttle','campus-shuttle','校园班车时刻、停靠站与换乘。\n查询校车时刻表，覆盖校园班车（东/西/南/北）、高新园区、太湖路园区及中区就近换乘路线。未明确当天运行类型时可省略 scheduleType 同时查看工作日与节假日时刻。',{fromCampus:campus,toCampus:campus,date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),scheduleType:z.enum(['workday','holiday','工作日','节假日']).optional()},true,formatShuttleForMcp);
   }
   if(process.env.CAMPUS_MCP_YOUTH==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限或报名队数/团队名额（unit=person 或 team；enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自学生端列表缓存，可能不是实时数据。',{
+    addHostTool('youth_list_activities','youth-activities','查青春科大二课活动：报名中、已结束或本人已报名。\n查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限或报名队数/团队名额（unit=person 或 team；enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自学生端列表缓存，可能不是实时数据。',{
       mode:z.enum(['enrolling','ended','enrolled']).optional().describe('查询范围，默认 enrolling'),
       keyword:z.string().max(100).optional().describe('按活动名称关键词筛选'),
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
-    addHostTool('youth_activity_detail','youth-detail','查看单个二课活动的举办时间、地点、报名人数/人数上限或报名队数/团队名额（unit=person 或 team）、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
-    addHostTool('youth_credits_attendance','youth-credits','查询本人二课五育总学时、各模块学时与星级评分（满分 5 分）、综合均值、学时明细及志愿服务签到记录。',{
+    addHostTool('youth_activity_detail','youth-detail','二课详情：场次、名额、考勤及取消规则。\n查看单个二课活动的举办时间、地点、报名人数/人数上限或报名队数/团队名额（unit=person 或 team）、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
+    addHostTool('youth_credits_attendance','youth-credits','本人二课五育学时、星级与考勤记录。\n查询本人二课五育总学时、各模块学时与星级评分（满分 5 分）、综合均值、学时明细及志愿服务签到记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
   }
   if(process.env.CAMPUS_MCP_YOUTH_ACTIONS==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课活动报名草稿（核对资格与余量）。需要额外填表或马拉松项目会提示前往官网；常规活动准备好后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
-    addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
+    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。需要额外填表或马拉松项目会提示前往官网；常规活动准备好后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
+    addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消二课报名，须本人确认。\n准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
     addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。',{planId:z.string().uuid()});
   }
   if(process.env.CAMPUS_MCP_BB==='1') {
     const schoolId=z.string().regex(/^_?\d+(?:_\d+)?$/);
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
-    addHostTool('bb_list_assignments','bb-assignments','查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
-    addHostTool('bb_inspect_assignment','bb-inspect','查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','用本人指定的本机绝对路径附件直接提交 Blackboard 作业（上传并提交，不再冻结材料或经对话确认）。返回 submitted 表示已提交；uncertain 表示结果未核实；stopped_before_write 表示提交请求未发出。超时或连接中断时结果不明，不能据此判断提交失败，请先核对 Blackboard 官方记录。重交需 resubmit，允许迟交需 allowLate。',{
+    addHostTool('bb_list_assignments','bb-assignments','指定 BB 课程的作业、截止与未交状态。\n查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
+    addHostTool('bb_inspect_assignment','bb-inspect','查单条 BB 作业提交状态、截止与已交附件。\n查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
+    addHostTool('bb_submit_assignment','bb-submit','按本人指定的本机绝对路径直接提交 BB 作业，不再确认。\n用本人指定的本机绝对路径附件直接提交 Blackboard 作业（上传并提交，不再冻结材料或经对话确认）。返回 submitted 表示已提交；uncertain 表示结果未核实；stopped_before_write 表示提交请求未发出。超时或连接中断时结果不明，不能据此判断提交失败，请先核对 Blackboard 官方记录。重交需 resubmit，允许迟交需 allowLate。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
@@ -1168,7 +1168,7 @@ function registerTools(server) {
       resubmit:z.boolean().optional().describe('已有提交时重交设为 true'),
       allowLate:z.boolean().optional().describe('确认已过截止时间、且用户仍要求迟交时设为 true')
     },false);
-    addHostTool('bb_request_submission','bb-request','仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单并返回校园页链接：本人打开链接选好附件后直接点击提交，尚未提交。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
+    addHostTool('bb_request_submission','bb-request','未给路径、要手选附件时创建校园页链接，不直接交作业。\n仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单并返回校园页链接：本人打开链接选好附件后直接点击提交，尚未提交。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
   }
 
   server.registerTool(
@@ -1176,7 +1176,7 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。scope=notifai 查询 NotifAI 汇总的校方公开通知（本机缓存，含截止日期）：传 keyword/onlyDeadlines/deadlineDays/category/contentType 筛选，传 noticeId 读取单条正文节选。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
+        '校园资讯、活动、也西书架课程资料及 NotifAI 通知与截止。\n检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。scope=notifai 查询 NotifAI 汇总的校方公开通知（本机缓存，含截止日期）：传 keyword/onlyDeadlines/deadlineDays/category/contentType 筛选，传 noticeId 读取单条正文节选。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
       inputSchema: {
         scope: z.enum(['all', 'feed', 'materials', 'notifai']).optional().describe('查询范围：all、feed（仅校园资讯）、materials（仅课程资料）或 notifai（NotifAI 汇总的校方公开通知）'),
         query: z
@@ -1341,7 +1341,7 @@ function registerTools(server) {
     {
       title: '评课社区课程与点评',
       description:
-        '匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。',
+        '查 USTC 评课社区的课程、教师、评分和公开点评。\n匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。',
       inputSchema: z.strictObject({
         query: z.string().trim().min(1).max(150).optional().describe('课程名或课程号；与 courseId 二选一'),
         teachers: z
@@ -1388,7 +1388,7 @@ function registerTools(server) {
       {
         title: '校园资讯推荐偏好与反馈',
         description:
-          '记录对校园资讯的反馈（like/dislike/open/屏蔽或恢复来源或话题）或查看当前学到的推荐偏好画像（action: profile）。',
+          '校园资讯反馈、屏蔽与推荐画像查询。\n记录对校园资讯的反馈（like/dislike/open/屏蔽或恢复来源或话题）或查看当前学到的推荐偏好画像（action: profile）。',
         inputSchema: {
           action: z.enum([
             'like', 'dislike', 'open', 'impression',
@@ -1436,7 +1436,7 @@ function registerTools(server) {
       {
         title: '单话题推荐微调',
         description:
-          '按用户明确表达调整一个可读话题的推荐方向：话题 × 多推／少推 × 轻／中／重。轻档用于主动查找或表达可辨认兴趣，中档用于针对某条推荐明确表示有用或不感兴趣，重档只用于用户明确说「以后多推／少推」某类；宿主不能核实本人明确指令时，重档会被拒绝，不要依靠模型自报。返回改了哪项、依据来源与撤销编号；可用 action: undo 加 adjustmentId 撤销。不接受任意权重或整表替换。',
+          '调整或撤销单个推荐话题的偏好。\n按用户明确表达调整一个可读话题的推荐方向：话题 × 多推／少推 × 轻／中／重。轻档用于主动查找或表达可辨认兴趣，中档用于针对某条推荐明确表示有用或不感兴趣，重档只用于用户明确说「以后多推／少推」某类；宿主不能核实本人明确指令时，重档会被拒绝，不要依靠模型自报。返回改了哪项、依据来源与撤销编号；可用 action: undo 加 adjustmentId 撤销。不接受任意权重或整表替换。',
         inputSchema: {
           action: z.enum(['adjust', 'undo']).optional().describe('调整（默认）或撤销'),
           topic: z.enum(TOPIC_IDS).optional().describe('可读话题 ID（调整时必填）'),
@@ -1481,7 +1481,7 @@ function registerTools(server) {
       {
         title: '自定义校园 RSS / JSON 订阅源',
         description:
-          '查看、添加或移除用户自定义的公开 RSS / Atom / 静态 JSON 订阅源（仅限 https:// 公开网址，可用于接入外部社团或公众号聚合源）。',
+          '查看、添加或移除自定义 RSS、Atom 或 JSON 订阅。\n查看、添加或移除用户自定义的公开 RSS / Atom / 静态 JSON 订阅源（仅限 https:// 公开网址，可用于接入外部社团或公众号聚合源）。',
         inputSchema: {
           action: z.enum(['list', 'add', 'remove']).describe('操作类型'),
           id: z.string().max(100).optional().describe('订阅源 ID（用于 remove）'),

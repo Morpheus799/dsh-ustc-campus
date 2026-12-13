@@ -7,7 +7,7 @@ const range = { from: date, through: date, refresh: z.boolean().optional() };
 const page = { offset: z.number().int().min(0).max(100000).optional(), limit: z.number().int().min(1).max(50).optional() };
 const keyword = z.string().trim().min(1).max(80);
 export const queries = {
-  campus_agenda: ['综合日程：查询今天、本周等日期范围内的课程、考试、已报名二课、图书馆预约、本地事项与作业截止。优先用此工具，不要分别查各来源。',
+  campus_agenda: ['综合日程首选：课表、考试、已报名二课、预约、本地事项和作业截止。\n查今天、本周等综合安排时优先用此工具，不要分别查各来源。',
     { ...range, ...page, keyword:keyword.optional(), includeUnscheduled:z.boolean().optional() }]
 };
 

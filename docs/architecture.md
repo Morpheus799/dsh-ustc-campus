@@ -43,6 +43,9 @@
 
 ## 对话工具与确认
 
+- [skills.mjs](../src/skills.mjs) 经 [tools.mjs](../src/tools.mjs) 在 `skills` 服务可用时注册四个内嵌技能，卸载由宿主回收。制度目录只作路由，正文从校方读取；服务导航只提供入口。帮助和排障按安装版本的 Git 标签读取[功能指南](campus-capabilities.md)与[排障问答](troubleshooting.md)，本地保留只读与确认边界。验收时用日常 DSH 的新会话核对技能选择、原文链接和工具轨迹。
+- MCP 注册使用 `toolLoading: 'on-demand'`。支持的宿主将描述第一行列入目录，参数细节放到后续行；不另写旧版加载器，也不把原生工具放入 MCP。
+
 1. [mcp.mjs](../src/mcp.mjs) 注册 stdio 工具；[mcp-host.mjs](../src/mcp-host.mjs) 通过本地 IPC 将明确列出的操作交给 Host。MCP 子进程的公开数据目录与 Host 分开，不访问学校浏览器或 Windows 凭据。不要把登录凭据、Cookie 或原始上游响应送进工具结果。
 2. 对话中的西区／高新预约、高新取消预约和二课报名／取消先准备草稿，再由 [tools.mjs](../src/tools.mjs) 通过 [approval.mjs](../src/approval.mjs) 发起主对话确认。校园页二课入口复用同一套资格校验与结果核对，但在自己的确认界面提交，不接收对话草稿。**Blackboard 有两条路径，都直接提交、不再在对话里确认**：用户给出本机文件完整绝对路径时走 `bb_submit_assignment`（相对路径直接拒绝）；手动选附件时走 `bb_request_submission` 取得链接，在校园页选好文件后直接点击提交。两条路径都不冻结附件、不留附件副本、不产生回执，也没有事后二次确认；结果只给 `submitted` / `uncertain` / `stopped_before_write` 与 `message`、`assignment`。
 3. 写入结果应区分已核实、待核实和未提交；保留官方复查入口或可定位的本地深链。待核实时查状态，不自动重发写请求。校方写入、核实和本地同步是不同步骤。Blackboard 提交没有回执：`uncertain` 只能说明结果不明，不能据此判定失败，核对以 Blackboard 官方记录为准。
