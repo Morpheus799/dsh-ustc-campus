@@ -417,6 +417,16 @@ test('stop-profile returned or thrown allows direct install and never retries re
   }
 });
 
+test('an external upgrade supersedes a persisted hot update or restart reminder', t => {
+  const { dir } = setup(t);
+  mkdirSync(join(dir, 'updates'), { recursive: true });
+  for (const [state, toVersion] of [['updated_hot', '0.4.3'], ['restart_required', '0.5.2']]) {
+    writeFileSync(join(dir, 'updates', 'last-update.json'), JSON.stringify({ state, toVersion }));
+    const updater = createUpdater({ dir, manifest: { ...manifest, version: '0.5.2' } });
+    assert.equal(updater.info().updateJob, null);
+  }
+});
+
 test('HMR survives self-unload, exposes replacing on disk, and the new instance settles it', async t => {
   let newInstance;
   let dir;

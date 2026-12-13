@@ -1089,6 +1089,27 @@ test('account dialog offers a retry after partial logout and clears it on succes
   assert.equal(attempts, 2);
 });
 
+test('reopening the drawer never replays completed updates or mislabels older releases', async () => {
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  for (const latestVersion of ['0.5.1', '0.5.2']) {
+    const r = createHookRunner();
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch: async (_, init) => {
+        const value = JSON.parse(init.body).op === 'plugin-info'
+          ? { version: '0.5.2', updateJob: { state: 'updated_hot', toVersion: latestVersion } }
+          : { currentVersion: '0.5.2', latestVersion, hasUpdate: false };
+        return { ok: true, status: 200, json: async () => ({ value }) };
+      }
+    });
+    r.mount(PluginInfoDrawer, {});
+    await r.flushEffects();
+    await r.settle();
+    const text = r.textOf(r.render(PluginInfoDrawer, {}));
+    assert.doesNotMatch(text, /正在刷新界面|立即更新/);
+    assert.match(text, latestVersion === '0.5.1' ? /GitHub 最新发布版 v0.5.1，当前版本更高/ : /已是最新版本/);
+  }
+});
+
 test('managed drawer never asks for a release or shows self-update controls', async () => {
   const r = createHookRunner();
   const ops = [];

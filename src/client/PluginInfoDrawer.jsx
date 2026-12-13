@@ -58,7 +58,8 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
         setInfo(res);
         if (res?.selfUpdate === false) return;
         if (res?.latestCheck) setCheck(res.latestCheck);
-        if (res?.updateJob) setJob(res.updateJob);
+        // A completed hot update only needs a refresh in the window that initiated it.
+        if (res?.updateJob && res.updateJob.state !== 'updated_hot') setJob(res.updateJob);
         return campusApi('plugin-check-update', { force: false }, controller.signal).then((next) => {
           if (!controller.signal.aborted && mountedRef.current) setCheck(next);
         });
@@ -108,7 +109,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
         if (!mountedRef.current) return;
         setInfo(nextInfo);
         if (nextInfo?.latestCheck) setCheck(nextInfo.latestCheck);
-        const nextJob = nextInfo?.updateJob ?? null;
+        const nextJob = nextInfo?.updateJob?.toVersion === targetVersion ? nextInfo.updateJob : null;
         if (nextJob) setJob(nextJob);
 
         if (nextJob?.state === 'updated_hot' || (targetVersion && nextInfo?.version === targetVersion)) {
@@ -261,11 +262,14 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
           </div>
         </div>
 
-        {check ? (
+        {check && !check.error ? (
           <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="uc-account-row uc-account-row--spread">
               <span>
-                {hasUpdate ? `发现新版本 v${check.latestVersion}` : (check.latestVersion ? `已是最新版本（v${check.latestVersion}）` : '暂无新版本')}
+                {hasUpdate ? `发现新版本 v${check.latestVersion}`
+                  : !check.latestVersion ? '暂无新版本'
+                    : check.latestVersion === versionText ? '已是最新版本'
+                      : `GitHub 最新发布版 v${check.latestVersion}，当前版本更高`}
               </span>
               {hasUpdate ? <MdBadge tone="warning">可更新</MdBadge> : null}
             </div>

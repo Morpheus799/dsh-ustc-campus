@@ -6,7 +6,9 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
-## 0.5.2（未发布）
+## v0.5.2 — 2026-12-14
+
+- **更新提示**：不再把历史热更新记录显示成正在刷新。本机版本高于 GitHub 最新发布版时分别标明两个版本。
 
 - **跨平台凭据保存**：学校账号密码除 Windows 凭据管理器外，新增 macOS 钥匙串和 Linux Secret Service；凭据保存不可用时改为手动登录。
 - **浏览器回退与手动安装**：学校浏览器在 Chrome／Edge 不可用时，依次回退到系统 Chromium 和 Playwright 管理的 Chromium。Playwright Chromium 不会自动下载，只在手动触发时安装到插件自己的目录。
@@ -147,7 +149,7 @@
 
 | 版本 | GitHub Release | npm | 日期（北京时间） |
 | --- | --- | --- | --- |
-| 0.5.2 | 未发布 | 未发布 | — |
+| [0.5.2](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.5.2) | 有 | 无 | 2026-12-14 |
 | 0.5.1 | 有 | 有 | 2026-12-13 |
 | 0.5.0 | 有 | 无 | 2026-12-13 |
 | 0.4.3 | 有 | 有 | 2026-12-08（npm 12-09） |

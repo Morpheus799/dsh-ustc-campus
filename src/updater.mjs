@@ -790,8 +790,11 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   function info(data = {}) {
     if (data == null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length) throw new CampusInputError('插件信息参数无效');
     reconcile();
+    const job = state.job;
+    const obsolete = job?.toVersion && (compareVersions(job.toVersion, manifest.version) < 0
+      || (job.toVersion === manifest.version && job.state !== 'updated_hot'));
     return { name: PLUGIN_NAME, version: manifest.version, repositoryUrl: REPOSITORY_URL, releasesUrl: RELEASES_URL,
-      installSource: installSource(), ...capability(), latestCheck: state.check, updateJob: state.job };
+      installSource: installSource(), ...capability(), latestCheck: state.check, updateJob: obsolete ? null : job };
   }
   return { info, checkUpdate, applyUpdate };
 }
