@@ -3,7 +3,6 @@ import {
   campusApi,
   DAY_MS,
   faultOf,
-  readStoredInterests,
   safeExternalUrl,
   shClock,
   shIsoDate,
@@ -338,7 +337,8 @@ function NotifAiTodoDialog({ draft, onClose, onSubmitted }) {
   );
 }
 
-export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFault }) {
+const NO_INTERESTS = [];
+export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFault, localInterests=NO_INTERESTS, onInterestsChange }) {
   const [view, setView] = useState('all');
   const [sort, setSort] = useState('recommended');
   const [deadlineDays, setDeadlineDays] = useState(30);
@@ -349,7 +349,6 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFa
   const [keyword, setKeyword] = useState('');
   const [page, setPage] = useState(1);
 
-  const [localInterests, setLocalInterests] = useState(readStoredInterests);
   const [listData, setListData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -419,28 +418,25 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFa
     }
   }, [buildQuery, page]);
 
+  const latestList = useRef(loadList);
+  useEffect(() => { latestList.current = loadList; }, [loadList]);
+
   const runSync = useCallback(async (force = false) => {
     syncCtrlRef.current?.abort();
     const controller = new AbortController();
     syncCtrlRef.current = controller;
     setSyncing(true);
     try {
-      const res = await campusApi('notifai-sync', {
-        force,
-        query: buildQuery({ recordSearch: false })
-      }, controller.signal);
+      const res = await campusApi('notifai-sync', { force }, controller.signal);
       if (controller.signal.aborted) return;
-      if (res?.list) {
-        setListData(res.list);
-      } else if (res?.sync) {
-        setListData((prev) => (prev ? { ...prev, sync: res.sync } : prev));
-      }
+      await latestList.current({ recordSearch: false });
+      if (controller.signal.aborted) return;
       setSyncFault(res?.sync?.cachedCount === 0 ? faultOf(res) : null);
       if (force) {
         onShowSnackbar?.({
           message: res?.sync?.state === 'degraded'
             ? 'NotifAI 同步未完全成功，已保留本机缓存'
-            : `同步完成（新增/更新 ${res?.syncedNew ?? 0} 条）`
+            : `同步完成（新增 ${res?.syncedNew ?? 0} 条）`
         });
       }
     } catch (err) {
@@ -450,7 +446,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFa
     } finally {
       if (!controller.signal.aborted) setSyncing(false);
     }
-  }, [buildQuery, onShowSnackbar]);
+  }, [onShowSnackbar]);
 
   useEffect(() => () => {
     listCtrlRef.current?.abort();
@@ -528,6 +524,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFa
         };
       });
       setDetailNotice((prev) => (prev?.id === item.id ? { ...prev, bookmarked: nextBookmarked } : prev));
+      if (view === 'saved' && !nextBookmarked) void latestList.current({recordSearch:false});
       onShowSnackbar?.({ message: nextBookmarked ? '已加入「我的收藏」' : '已取消收藏' });
     } catch (err) {
       onShowSnackbar?.({ message: `操作失败：${err.message}` });
@@ -688,6 +685,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFa
             type="search"
             aria-label="搜索 NotifAI 通知"
             placeholder="搜索标题、摘要、来源、受众及已阅读正文"
+            maxLength={200}
             value={keywordInput}
             onChange={(e) => setKeywordInput(e.target.value)}
           />
@@ -887,10 +885,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFa
         open={profileOpen}
         onClose={() => setProfileOpen(false)}
         localInterests={localInterests}
-        onUpdateInterests={(next) => {
-          setLocalInterests(next);
-          writeStoredInterests(next);
-        }}
+        onUpdateInterests={onInterestsChange}
         onProfileChanged={() => void loadList({ recordSearch: false })}
         onShowSnackbar={onShowSnackbar}
       />

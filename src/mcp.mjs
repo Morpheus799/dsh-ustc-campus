@@ -21,6 +21,7 @@ import { z } from 'zod';
 
 import { DAY, localMidnight } from './calendar.mjs';
 import { openCampus } from './state.mjs';
+import { queries } from './planning.mjs';
 import { FEED_SOURCES } from './feed.mjs';
 import { TOPIC_IDS } from './recommender.mjs';
 import {
@@ -35,6 +36,7 @@ import {
   MAX_TIMETABLE_ENTRIES,
   MAX_UNSCHEDULED,
   RANGE_LIMIT_DAYS,
+  campusOperationTimeout,
   SERVER_NAME,
   SOURCE_URL,
   TIME_RE,
@@ -50,7 +52,6 @@ import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from '.
 const SERVER_VERSION = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8')
 ).version;
-const IPC_TIMEOUT_MS = 26_000;
 const IPC_MAX_BYTES = 3 * 1024 * 1024;
 
 const FEED_CATEGORY_SET = new Set(FEED_CATEGORIES);
@@ -217,7 +218,7 @@ function requestHost(op, args = {}) {
     }
 
     socket.setEncoding('utf8');
-    const timeoutMs = op === 'bb-submit' ? 61_000 : op === 'bb-assignments' && args?.checkStatus === true ? 46_000 : IPC_TIMEOUT_MS;
+    const timeoutMs = campusOperationTimeout(op, args) + 1_000;
     timer = setTimeout(() => finish({ ok: false, code: 'unavailable', message: '请求超时，请稍后重试。', fault: makeFault('timeout', 'ipc_timeout') }), timeoutMs);
     timer.unref?.();
 
@@ -539,6 +540,7 @@ function feedItem(item) {
     title: item.title,
     url: clickableUrl(item.url),
     date: item.date ?? null,
+    ...(item.publishDate && { publishDate:item.publishDate }),
     time: item.time ?? null,
     location: item.location ?? null,
     start: item.start ?? null,
@@ -606,6 +608,7 @@ function cleanShuttleBranch(raw) {
       source: {
         label: raw.source.label,
         url: raw.source.url,
+        fetchedAt: raw.source.fetchedAt,
         ...(raw.source.scheduleDate ? { scheduleDate: raw.source.scheduleDate } : {}),
         ...(raw.source.verifiedOn ? { verifiedOn: raw.source.verifiedOn } : {})
       }
@@ -613,13 +616,17 @@ function cleanShuttleBranch(raw) {
     ...(hasRoutes
       ? {
         routes: raw.routes.map((r) => ({
-          route: r.route,
+          route: r.route ?? r.id ?? r.stops?.join(' → '),
           stops: r.stops,
           departures: Array.isArray(r.departures) ? r.departures.map(cleanDep) : []
         }))
       }
       : (Array.isArray(raw.departures) ? { departures: raw.departures.map(cleanDep) } : {}))
   };
+}
+
+function shuttleDay(raw) {
+  return {autoScheduleType: raw.autoScheduleType, dayBasis: raw.dayBasis, dayBadge: raw.dayBadge};
 }
 
 function formatShuttleForMcp(raw) {
@@ -636,6 +643,7 @@ function formatShuttleForMcp(raw) {
       ...(raw.transferNotice ? { transferNotice: raw.transferNotice } : {}),
       ...(Array.isArray(raw.warnings) && raw.warnings.length ? { warnings: raw.warnings } : {}),
       ...(raw.fault ? { fault: raw.fault } : {}),
+      ...shuttleDay(raw),
       schedules: {
         workday: cleanShuttleBranch(raw.schedules.workday),
         holiday: cleanShuttleBranch(raw.schedules.holiday)
@@ -643,7 +651,7 @@ function formatShuttleForMcp(raw) {
     };
   }
   const cleaned = cleanShuttleBranch(raw);
-  return raw.fault ? { ...cleaned, fault: raw.fault } : cleaned;
+  return { ...cleaned, ...shuttleDay(raw), ...(raw.fault && {fault:raw.fault}) };
 }
 
 function materialsResult(result) {
@@ -1033,16 +1041,20 @@ function registerTools(server) {
     'youth-activities':value=>value?.mode==='enrolled'?YOUTH_ENROLLED_LINK:YOUTH_PORTAL_LINK,
     'youth-detail':YOUTH_PORTAL_LINK,'youth-credits':YOUTH_ENROLLED_LINK,
     'youth-enroll-prepare':YOUTH_ENROLLED_LINK,'youth-cancel-prepare':YOUTH_ENROLLED_LINK,'youth-action-status':YOUTH_ENROLLED_LINK,
-    'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-inspect':bbResultLink,'bb-request':value=>value.state==='awaiting_materials'?bbMaterialsLink(value.id):bbResultLink(value),'bb-submit':bbResultLink,'bb-status':bbResultLink };
+    'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-inspect':bbResultLink,'bb-request':value=>bbMaterialsLink(value.id),'bb-submit':bbResultLink };
   const addHostTool=(name,op,description,inputSchema,readOnlyHint=true,transform=null)=>server.registerTool(name,{
     description,inputSchema,annotations:{readOnlyHint,openWorldHint:true},
   },async args=>{
+    if (queries[op]?.[1].from) {
+      const range = checkedRange(args.from,args.through);
+      if (range.error) return errorResult(range.error);
+    }
     const reply=await requestHost(op,args);
     const review=reviews[op];
     if (op === 'bb-submit' && (reply.outcomeUnknown || (reply.ok && reply.value == null))) {
       return textResult(withReport({
         state: 'uncertain',
-        message: '未收到可核实的提交结果。请先到 Blackboard 查看该作业的官方提交记录，不要重复提交。'
+        message: '提交请求已发出但没有取得结果，结果不明：不能据此判断提交失败或成功。请先在 Blackboard 核对官方记录，确认未提交后再重试。'
       }, name), bbResultLink({ reviewUrl: `https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=${args.courseId}&content_id=${args.contentId}&mode=view` }));
     }
     if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code, reply.fault);
@@ -1055,6 +1067,13 @@ function registerTools(server) {
         : typeof review === 'function' ? review(reply.value) : review;
     return textResult(withReport(out, name), reviewLink);
   });
+  if (process.env.CAMPUS_MCP_PLANNER === '1') {
+    const dayLink = value => localResultLink({date:value.from});
+    reviews.campus_agenda = dayLink;
+    for (const [name,[description,fields]] of Object.entries(queries)) {
+      addHostTool(name,name,description + (fields.from ? ' 北京时间，含首尾最多31天。' : ''), z.strictObject(fields),true);
+    }
+  }
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
     addHostTool('school_grade_terms','grade-terms','查询本人教务成绩单可选的学期与修读类型。',{ });
@@ -1141,7 +1160,7 @@ function registerTools(server) {
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','直接把本机指定路径的文件上传并提交到 Blackboard 作业（无需去校园页选文件，也无需额外确认），提交后自动核对官方回执；核对为已提交后，校园日程里同一条 Blackboard 待办会自动划掉，无需再提示用户手动标记。已交过需传 resubmit: true；确认已过截止时间时需传 allowLate: true。未识别到截止时间不阻止提交，是否受理以 Blackboard 为准。',{
+    addHostTool('bb_submit_assignment','bb-submit','用本人指定的本机绝对路径附件直接提交 Blackboard 作业（上传并提交，不再冻结材料或经对话确认）。返回 submitted 表示已提交；uncertain 表示结果未核实；stopped_before_write 表示提交请求未发出。超时或连接中断时结果不明，不能据此判断提交失败，请先核对 Blackboard 官方记录。重交需 resubmit，允许迟交需 allowLate。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
@@ -1149,8 +1168,7 @@ function registerTools(server) {
       resubmit:z.boolean().optional().describe('已有提交时重交设为 true'),
       allowLate:z.boolean().optional().describe('确认已过截止时间、且用户仍要求迟交时设为 true')
     },false);
-    addHostTool('bb_request_submission','bb-request','仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
-    addHostTool('bb_submission_status','bb-status','查询 Blackboard 提交单的官方回执状态。',{id:z.string().uuid()});
+    addHostTool('bb_request_submission','bb-request','仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单并返回校园页链接：本人打开链接选好附件后直接点击提交，尚未提交。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
   }
 
   server.registerTool(
@@ -1176,7 +1194,7 @@ function registerTools(server) {
           .max(12)
           .optional()
           .describe('用户明确给出的兴趣关键词，用于推荐排序'),
-        offset: z.number().int().min(0).max(500).optional().describe('分页起点（校园资讯与 NotifAI 通知通用），默认 0'),
+        offset: z.number().int().min(0).max(20000).optional().describe('分页起点（校园资讯与 NotifAI 通知通用），默认 0'),
         limit: z.number().int().min(1).max(30).optional().describe('返回多少条结果，默认 10'),
         onlyDeadlines: z.boolean().optional().describe('仅 notifai：只看有截止日期的通知，按截止日期升序'),
         deadlineDays: z.number().int().min(1).max(90).optional().describe('仅 notifai：未来 N 天内截止（1–90，默认 30）；传入即只看有截止日期的通知'),

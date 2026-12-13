@@ -10,6 +10,7 @@ import { CampusApp } from './client/CampusApp.jsx';
 import { CampusCapIcon } from './client/icons.jsx';
 import {
   CalendarToolCard,
+  PlannerToolCard,
   ReceiptToolCard,
   ScheduleToolCard,
   ShuttleToolCard,
@@ -26,9 +27,7 @@ const TOOL_VIEW_COMPONENTS = [
   ['mcp__ustc_campus__school_timetable', withToolCardBoundary(ScheduleToolCard)],
   ['mcp__ustc_campus__school_exams', withToolCardBoundary(ScheduleToolCard)],
   ['mcp__ustc_campus__campus_shuttle', withToolCardBoundary(ShuttleToolCard)],
-  ['mcp__ustc_campus__bb_submit_assignment', withToolCardBoundary(ReceiptToolCard)],
-  ['mcp__ustc_campus__bb_submission_status', withToolCardBoundary(ReceiptToolCard)],
-  ['campus_submit_bb', withToolCardBoundary(ReceiptToolCard)],
+  ['mcp__ustc_campus__campus_agenda', withToolCardBoundary(PlannerToolCard)],
   ['campus_submit_library_booking', withToolCardBoundary(ReceiptToolCard)],
   ['campus_submit_hs_library', withToolCardBoundary(ReceiptToolCard)],
   ['campus_submit_youth_action', withToolCardBoundary(ReceiptToolCard)]

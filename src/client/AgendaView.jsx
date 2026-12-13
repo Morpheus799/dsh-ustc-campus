@@ -18,6 +18,7 @@ import {
   utcDateIso
 } from './api.mjs';
 import { FaultReportButton } from './FaultReportButton.jsx';
+import { agendaDiagnostic } from '../faults.mjs';
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -601,15 +602,17 @@ export function AgendaView({
     } else if (agenda.youth?.state === 'failure') {
       chips.push({ tone: 'warning', text: '二课同步失败，请稍后刷新' });
     }
-    const assignments = agenda.assignments;
-    if (assignments?.state === 'ok' || assignments?.state === 'partial') {
+    const assignments = agenda.faults?.some(f=>f.source === 'assignments') ? null : agenda.assignments;
+    if (assignments?.connection === 'not_connected' && agenda.accountState === 'connected' && !agenda.syncing) {
+      chips.push({tone:'warning', text:'Blackboard 未连接，请从学号登录入口完成 BB 验证'});
+    } else if (assignments?.state === 'ok' || assignments?.state === 'partial') {
       const count = assignments.open?.length ?? 0;
       chips.push({ tone: assignments.complete ? 'secondary' : 'warning',
         text: `本学期 Blackboard 作业待办：${count} 项${assignments.complete ? '' : '（部分）'}` });
     } else if (assignments?.state === 'unavailable' || (assignments?.state === 'not_connected' && agenda.accountState === 'connected' && !agenda.syncing)) {
       chips.push({ tone: 'warning', text: '暂时无法同步本学期 BB 作业，请稍后刷新' });
     }
-    const reservations = agenda.reservations;
+    const reservations = agenda.faults?.some(f=>f.source === 'west' || f.source === 'hs') ? null : agenda.reservations;
     if (reservations?.count) {
       const count = agenda.entries.filter(entry => entry.kind === 'reservation').length;
       chips.push({ tone: reservations.complete ? 'tertiary' : 'warning',
@@ -821,14 +824,21 @@ export function AgendaView({
           tone="error"
           action={<FaultReportButton fault={errorFault} tool="desktop_agenda" onReportFault={onReportFault} />}
         >
-          {errorMsg}
+          日程接口：{errorMsg} {errorFault && <code>{agendaDiagnostic(errorFault).code}</code>}
         </MdStatusBanner>
       ) : null}
-      {!errorMsg && faultOf(agenda) ? (
-        <MdStatusBanner tone="warning" action={<FaultReportButton fault={faultOf(agenda)} tool="desktop_agenda" onReportFault={onReportFault} />}>
-          部分日程未能同步，已显示可用记录。
-        </MdStatusBanner>
-      ) : null}
+      {!errorMsg && (agenda?.faults ?? (faultOf(agenda) ? [agenda.fault] : [])).map(fault => {
+        const {source,label,code,message} = agendaDiagnostic(fault);
+        const cachedAt = agenda.freshness?.[source]?.at;
+        return (
+          <MdStatusBanner key={source + code} tone="warning"
+            action={<FaultReportButton fault={fault} tool="desktop_agenda" onReportFault={onReportFault} />}>
+            <strong>{label}</strong>：{message}
+            {cachedAt ? ' 上次同步：' + shIsoDate(cachedAt) + ' ' + shClock(cachedAt) + '。' : ''}
+            {' '}<code>{code}</code>
+          </MdStatusBanner>
+        );
+      })}
       {schoolAlert ? (
         <MdStatusBanner
           tone={schoolAlert.tone}
@@ -849,6 +859,16 @@ export function AgendaView({
               {agenda ? `${agenda.from} 至 ${agenda.through} · ${entries?.length ?? 0} 项` : '正在加载日程…'}
             </span>
           </MdBadge>
+          {agenda?.freshness && agenda.accountState === 'connected' && (
+            <details className="uc-muted uc-tabular">
+              <summary>同步时间</summary>
+              {Object.entries({school:'课表',exams:'考试',youth:'二课',assignments:'BB 作业',west:'西区图书馆',hs:'高新图书馆'}).map(([key,label]) => {
+                const source = agenda.freshness[key];
+                if (!source) return null;
+                return <div key={key}>{label}：{source.at ? shIsoDate(source.at) + ' ' + shClock(source.at) : '尚未完整同步'}{source.at && source.stale ? '（旧缓存）' : ''}</div>;
+              })}
+            </details>
+          )}
           {syncChips.map((c, i) => (
             <MdBadge key={i} tone={c.tone}>{c.text}</MdBadge>
           ))}
@@ -1131,7 +1151,9 @@ export function AgendaView({
                           {[item.courseTitle, `${item.date} ${item.time} 截止`].filter(Boolean).join(' · ')}
                         </div>
                       </div>
-                      <MdBadge tone={overdue ? 'error' : 'secondary'}>{overdue ? '已逾期' : '待提交'}</MdBadge>
+                      <MdBadge tone={overdue ? 'error' : item.status === 'unknown' ? 'warning' : 'secondary'}>
+                        {overdue && '已逾期 · '}{item.status === 'draft_present' ? '已有草稿' : item.status === 'not_submitted' ? '待提交' : '提交待核对'}
+                      </MdBadge>
                     </li>
                   );
                 })() : (
@@ -1163,7 +1185,11 @@ export function AgendaView({
                 ))}
               </ul>
             ) : (
-              <p className="uc-muted uc-agenda-deck-empty">没有未完成的待办或 Blackboard 作业。</p>
+              <p className="uc-muted uc-agenda-deck-empty">
+                {agenda?.assignments?.complete && !agenda.faults?.some(f => f.source === 'assignments')
+                  ? '没有未完成的待办或已同步的 Blackboard 作业。'
+                  : agenda?.accountState === 'connected' ? '暂无本地待办，Blackboard 作业尚未完整核对。' : '暂无本地待办。'}
+              </p>
             ))}
             {sideCard === 1 && (archiveRows.length ? (
                 <ul className="uc-task-list">

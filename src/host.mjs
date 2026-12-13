@@ -17,6 +17,7 @@ import { createHsLibrary } from './hs-library.mjs';
 import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
 import { createTrainingPlan } from './training-plan.mjs';
+import { createPlanner } from './planning.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
 import { createNotifAi } from './notifai.mjs';
 import { createUpdater } from './updater.mjs';
@@ -67,7 +68,7 @@ export function apply(ctx) {
   const dir = join(ctx.profileContext.dir, 'ustc-campus');
   const campus = openCampus(dir);
   const school = createSchool({ dir, vault:createSchoolVault(dir), invalidateAccountData });
-  const bb = createBb({ dataDir: join(dir, 'bb'), withSchoolContext: school.withSchoolContext });
+  const bb = createBb({ withSchoolContext: school.withSchoolContext });
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolContext});
@@ -177,14 +178,14 @@ export function apply(ctx) {
     ]);
     return result;
   }
-  async function readBooking(read) {
+  async function readForAccount(read) {
     const epoch=accountEpoch;
     const result=await read();
     if(epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新查询。');
     return result;
   }
   async function prepareBooking(data) {
-    const result=await readBooking(()=>libraryBooking.prepare(data));
+    const result=await readForAccount(()=>libraryBooking.prepare(data));
     if(result.state!=='ready') return result;
     for(const [id,item] of libraryApprovals) if(item.expiry<=Date.now()) libraryApprovals.delete(id);
     const message='等待本人确认，尚未提交。';
@@ -194,7 +195,7 @@ export function apply(ctx) {
   async function bookingStatus({planId}) {
     const approval=libraryApprovals.get(planId);
     if(approval?.busy) return {state:'busy',planId,message:'正在处理此预约，请勿重复提交。'};
-    const result=await readBooking(()=>libraryBooking.status({planId}));
+    const result=await readForAccount(()=>libraryBooking.status({planId}));
     if (result.state === 'verified' && result.plan?.date) personal.refreshReservations('west', result.plan.date);
     if(result.state!=='ready') return result;
     if(!approval || libraryApprovals.get(planId)!==approval || approval.expiry<=Date.now()) {
@@ -202,7 +203,7 @@ export function apply(ctx) {
     }
     return {...result,message:approval.message};
   }
-  const reservations=({date})=>readBooking(()=>libraryBooking.reservations({date}));
+  const reservations=({date})=>readForAccount(()=>libraryBooking.reservations({date}));
 
   async function confirmBooking({planId},approve,signal) {
     const draft=await bookingStatus({planId});
@@ -309,15 +310,9 @@ export function apply(ctx) {
     return result;
   }
 
-  async function verifiedBb(operation) {
-    const epoch = accountEpoch;
-    const result = await operation;
-    const assignment = result?.assignment;
-    if (epoch === accountEpoch && result?.preparation?.state === 'verified'
-      && typeof assignment?.courseId === 'string' && typeof assignment?.contentId === 'string') {
-      try { personal.markAssignmentSubmitted(assignment.courseId, assignment.contentId, result.preparation.result?.submittedAtText); }
-      catch { /* the official receipt still stands even if the local list cannot be updated */ }
-    }
+  async function submitBb(operation) {
+    const result = await readForAccount(() => operation(accountSignal.signal));
+    if (result.state === 'submitted') personal.refreshAssignments();
     return result;
   }
 
@@ -326,6 +321,7 @@ export function apply(ctx) {
   }
 
   async function dispatchOwner(op,data) {
+    if (op === 'item-find' || op === 'item-mutate') campus.setFeedAccount(school.feedAccountKey());
     const localOp = localOps.get(op);
     if (localOp) return localOp(data);
     if(op==='agenda-local') return campus.agenda({ ...data, includeDemo: false });
@@ -338,6 +334,7 @@ export function apply(ctx) {
       campus.validateAgendaRange(data.from, data.through);
       const epoch = accountEpoch;
       const { schoolEntries, ...metadata } = await personal.agenda(data);
+      campus.setFeedAccount(school.feedAccountKey());
       if (epoch === accountEpoch) refreshIdentity();
       const accountState = school.status().state;
       const demoAvailable = accountState === 'signed_out' && !school.ownsCachedData();
@@ -374,7 +371,6 @@ export function apply(ctx) {
     if(op==='bb-login') return school.openBlackboardLogin();
     if(op==='school-credentials-save') return school.saveCredentials(data);
     if(op==='bb-requests') return bbActions.list();
-    if(op==='bb-status') return bbActions.status(data.id);
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
     if(op==='plan-read') {
@@ -389,7 +385,7 @@ export function apply(ctx) {
     if(op==='library-booking-prepare') return prepareBooking(data);
     if(op==='library-booking-status') return bookingStatus(data);
     if(op==='library-booking-reservations') return reservations(data);
-    if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
+    if(op==='library-booking-unresolved') return readForAccount(libraryBooking.unresolved);
     if(op==='youth-detail') return readYouthDetail(data);
     if(op==='youth-list') return readYouthList(data);
     if(op==='youth-credits') return readYouthCredits(data);
@@ -423,8 +419,17 @@ export function apply(ctx) {
     if(op==='feed-custom-remove') return { ...campus.removeCustomFeed(data), subscriptions: campus.listCustomFeeds() };
     return dispatch(campus,school,op,data);
   }
+  const plan = createPlanner({
+    async readAgenda({from,through,refresh}) {
+      campus.validateAgendaRange(from,through);
+      const {schoolEntries,...metadata} = await personal.agenda({from,through,refresh},{waitForSources:true});
+      campus.setFeedAccount(school.feedAccountKey());
+      return {...campus.agenda({from,through},{schoolEntries}), ...metadata};
+    },
+  });
   ctx.provide('ustcCampus', {
     ...campus,
+    plan:(name,args) => readForAccount(()=>plan(name,args)),
     agenda: data => campus.agenda({ ...data, includeDemo: data?.includeDemo === true && canUseDemo() }),
     queryFeed,
     feedProfile: readFeedProfile,
@@ -436,9 +441,7 @@ export function apply(ctx) {
     return personal.timetableFor(data);
   } });
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,
-    status:data=>verifiedBb(bbActions.status(data)),
-    confirm:(data,approve,signal)=>verifiedBb(bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal]))),
-    submitDirect:(data,signal)=>verifiedBb(bbActions.submitDirect(data,signal?AbortSignal.any([signal,accountSignal.signal]):accountSignal.signal))});
+    submitDirect:data=>submitBb(signal=>bbActions.submitDirect(data,signal))});
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcLibraryBooking',{prepare:prepareBooking,status:bookingStatus,reservations,confirm:confirmBooking});
@@ -465,6 +468,7 @@ export function apply(ctx) {
   ctx.effect(() => async () => {
     accountEpoch++;
     accountSignal.abort();
+    bbActions.clear();
     notifai.close();
     personal.close();
     campus.close();
@@ -478,7 +482,7 @@ export function apply(ctx) {
       try {
         if(type.split(';',1)[0].trim().toLowerCase()==='multipart/form-data') {
           const data=await readBbMaterials(request,type);
-          return Response.json({value:await bbActions.prepare(data)}, {headers});
+          return Response.json({value:await submitBb(signal=>bbActions.upload(data,signal))}, {headers});
         }
         if(type.split(';',1)[0].trim().toLowerCase()!=='application/json') {
           return Response.json({ error: '支持 JSON 请求或 BB 附件表单' }, {status:415,headers});

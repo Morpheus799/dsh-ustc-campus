@@ -1500,9 +1500,11 @@ export function createSchool({
     if (unmappedWeeks) warnings.push(`week_date_mapping_missing:${unmappedWeeks}`);
     if (custom) warnings.push(`custom_dates_not_expanded:${custom}`);
     if (invalid) warnings.push(`activity_shape_unverified:${invalid}`);
-    const codes = new Set();
+    const codes = new Set(), names = new Set();
     let courseCodesComplete = true;
     for (const lesson of data.lessons) {
+      const name = boundedText(lesson?.course?.nameZh ?? lesson?.course?.name);
+      if (name) names.add(name);
       const code = boundedText(lesson?.course?.code, 64);
       if (code) codes.add(code);
       else courseCodesComplete = false;
@@ -1513,7 +1515,7 @@ export function createSchool({
       count: countLessons(data.lessons),
       accountKey: feedOwnerKey(studentId),
       semesterName,
-      selectedCourses: { codes: [...codes], complete: courseCodesComplete },
+      selectedCourses: { codes: [...codes], names: [...names], complete: courseCodesComplete },
       entries: events,
       mappedDates: [...new Set(allDates.values())].sort(),
       warnings,
@@ -1680,10 +1682,20 @@ export function createSchool({
   async function continueBlackboardLogin(page, url, followed, timeout) {
     if (url.origin !== BB_ORIGIN) return false;
     const gateway = url.pathname === BB_GATEWAY_PATH;
-    if (!gateway && url.pathname !== '/' && !url.pathname.startsWith('/webapps/login')
-      && !(isBlackboardPortal(url) && (await visibleItems(page, 'form#loginForm')).length)) return false;
+    // frameset.jsp can contain a guest portal instead of redirecting to login.
+    if (isBlackboardPortal(url)) {
+      let guest = false;
+      for (const frame of page.frames?.() ?? [page]) {
+        if (parseUrl(frame.url())?.origin !== BB_ORIGIN) continue;
+        if (await locatorCount(frame.locator?.('form#loginForm, a[id="topframe.login.label"]'))) {
+          guest = true;
+          break;
+        }
+      }
+      if (!guest) return false;
+    } else if (!gateway && url.pathname !== '/' && !url.pathname.startsWith('/webapps/login')) return false;
     const target = gateway ? bbGatewayLoginUrl : bbLoginUrl.href;
-    if (followed.has(target)) return false;
+    if (followed.has(target)) throw blackboardAuthError('expired');
     followed.add(target);
     await page.goto(target, { waitUntil: 'domcontentloaded', timeout });
     return true;

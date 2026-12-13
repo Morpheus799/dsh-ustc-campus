@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { localMidnight } from '../src/calendar.mjs';
+import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 import {
   createExams,
   EXAM_SOURCE,
@@ -72,7 +73,7 @@ function fixture({
   };
 }
 
-function makeExams(handler = fixture(), { withSchoolContext } = {}) {
+function makeExams(handler = fixture(), { withSchoolContext, cache } = {}) {
   const calls = [];
   const context = {
     request: {
@@ -83,7 +84,8 @@ function makeExams(handler = fixture(), { withSchoolContext } = {}) {
     }
   };
   const exams = createExams({
-    withSchoolContext: withSchoolContext ?? (async (callback) => callback(context))
+    withSchoolContext: withSchoolContext ?? (async (callback) => callback(context)),
+    cache
   });
   return { exams, calls, context };
 }
@@ -401,3 +403,34 @@ test('redirects, content type, size and missing student id are rejected', async 
   })).exams;
   await expectCode(tooLarge.read({ from: '2026-11-01', through: '2026-11-30' }), 'too_large');
 });
+
+test('an explicit force re-reads the exam page instead of the fresh two-hour snapshot', async () => {
+  let now = Date.parse('2026-12-01T00:00:00+08:00');
+  const cache = createSnapshotCache(null, { now: () => now });
+  let table = examTable();
+  const { exams, calls } = makeExams(
+    fixture({ info: (url) => htmlResponse(url.href, table) }),
+    { cache }
+  );
+  const range = { from: '2026-11-01', through: '2026-12-31' };
+
+  const first = await exams.read(range);
+  assert.equal(first.count, 2);
+  const afterFirst = calls.length;
+  assert.equal(afterFirst, 3);
+
+  now += 60 * 60_000;
+  table = examTable([
+    ...ROWS,
+    ['NEW.01', '期末考试', '新增课程', '2026-12-25 09:00~11:00', '101', '第一教学楼', '东区', '']
+  ]);
+  const cached = await exams.read(range);
+  assert.equal(calls.length, afterFirst, 'a fresh snapshot is served without a request');
+  assert.equal(cached.count, 2);
+
+  const forced = await exams.read({ ...range, force: true });
+  assert.ok(calls.length > afterFirst, 'force must go back to the exam page');
+  assert.equal(forced.count, 3);
+  assert.ok(forced.entries.some((entry) => entry.course === '新增课程'));
+});
+

@@ -186,6 +186,12 @@ function CardShell({ icon, title, subtitle, badge, action, loading = false, rawP
   );
 }
 
+const DATE_HEADING_STYLE = {
+  fontSize: 'var(--md-sys-typescale-label-medium-size)',
+  fontWeight: 600,
+  color: 'var(--md-sys-color-primary)'
+};
+
 function ReviewButton({ review }) {
   if (!review?.url) return null;
   const local = parseLocalResultLink(review.url);
@@ -496,7 +502,7 @@ export function ScheduleToolCard(props) {
         <div className="uc-tool-list">
           {grouped.map(([date, list]) => (
             <div key={date} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <div className="uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-label-medium-size)', fontWeight: 600, color: 'var(--md-sys-color-primary)' }}>
+              <div className="uc-tabular" style={DATE_HEADING_STYLE}>
                 {date} {weekdayZh(date)}
               </div>
               {list.map((item, idx) => (
@@ -536,13 +542,8 @@ export function ShuttleToolCard(props) {
   const parsed = parseToolCallProps(props);
   const { phase, data, rawText, isError, errorText } = parsed;
   const isLoading = phase === 'preparing' || phase === 'start';
-  const [selectedType, setSelectedType] = useState('workday');
-
-  useEffect(() => {
-    if (data?.weekdayRuleDayType === 'holiday' || data?.weekdayRuleDayType === 'workday') {
-      setSelectedType(data.weekdayRuleDayType);
-    }
-  }, [data?.weekdayRuleDayType]);
+  const [override, setOverride] = useState(null);
+  const selectedType = override ?? data?.autoScheduleType ?? data?.weekdayRuleDayType ?? 'workday';
 
   if (isLoading && !data) {
     return (
@@ -585,7 +586,7 @@ export function ShuttleToolCard(props) {
     <CardShell
       icon={<BusIcon size={18} />}
       title={directionTitle}
-      subtitle={[data.date, data.weekdayLabel, dayLabel].filter(Boolean).join(' · ')}
+      subtitle={[data.date, data.weekdayLabel, data.dayBadge && (!data.schedules || selectedType === data.autoScheduleType) ? data.dayBadge : dayLabel].filter(Boolean).join(' · ')}
       badge={nextTime ? <MdBadge tone="primary" className="uc-tabular">下一班 {nextTime}</MdBadge> : null}
       action={<ReviewButton review={data.review} />}
       rawPayload={parsed}
@@ -595,7 +596,7 @@ export function ShuttleToolCard(props) {
           <MdSegmentedButton
             ariaLabel="切换班车运行类型"
             value={selectedType}
-            onChange={setSelectedType}
+            onChange={setOverride}
             options={[
               { value: 'workday', label: '工作日' },
               { value: 'holiday', label: '节假日' }
@@ -616,7 +617,7 @@ export function ShuttleToolCard(props) {
                 {(r.stops ?? []).join(' → ') || r.route}
               </div>
               <div className="uc-time-pills">
-                {(r.departures ?? []).slice(0, 18).map((d, di) => (
+                {(r.departures ?? []).map((d, di) => (
                   <span
                     key={`${d.time}-${di}`}
                     className={`uc-time-pill uc-tabular ${nextTime === d.time ? 'uc-time-pill--next' : ''}`.trim()}
@@ -625,9 +626,6 @@ export function ShuttleToolCard(props) {
                     {d.time}
                   </span>
                 ))}
-                {(r.departures ?? []).length > 18 ? (
-                  <span className="uc-tool-sub">等 {r.departures.length} 班</span>
-                ) : null}
               </div>
             </div>
           ))}
@@ -644,11 +642,8 @@ export function ShuttleToolCard(props) {
 const RECEIPT_STATE_META = {
   verified: { label: '已核验', tone: 'success' },
   uncertain: { label: '待核实', tone: 'warning' },
-  processing: { label: '处理中', tone: 'primary' },
   executing: { label: '提交中', tone: 'primary' },
   ready: { label: '待确认', tone: 'primary' },
-  awaiting_materials: { label: '待选附件', tone: 'warning' },
-  stopped_before_write: { label: '未提交', tone: 'neutral' },
   cancelled: { label: '已取消', tone: 'neutral' },
   rejected: { label: '未通过', tone: 'error' },
   denied: { label: '已拒绝', tone: 'neutral' },
@@ -657,13 +652,13 @@ const RECEIPT_STATE_META = {
   not_connected: { label: '未登录', tone: 'warning' },
   unavailable: { label: '暂不可用', tone: 'error' },
   incomplete: { label: '未完成', tone: 'error' },
-  failure: { label: '失败', tone: 'error' }
+  failure: { label: '失败', tone: 'error' },
+  not_found: { label: '记录不存在', tone: 'neutral' },
+  school_login_pending: { label: '待登录', tone: 'warning' },
+  school_mfa_required: { label: '需验证', tone: 'warning' }
 };
 
 const RECEIPT_TITLES = {
-  campus_submit_bb: 'Blackboard 作业提交回执',
-  mcp__ustc_campus__bb_submit_assignment: 'Blackboard 作业提交回执',
-  mcp__ustc_campus__bb_submission_status: 'Blackboard 作业提交回执',
   campus_submit_library_booking: '西区图书馆预约回执',
   campus_submit_hs_library: '高新园区图书馆预约回执',
   campus_submit_youth_action: '第二课堂报名/取消回执'
@@ -673,12 +668,8 @@ export function ReceiptToolCard(props) {
   const parsed = parseToolCallProps(props);
   const { phase, toolName, data, rawText, isError, errorText } = parsed;
   const isLoading = phase === 'preparing' || phase === 'start';
-  const isBb = toolName === 'campus_submit_bb' || toolName === 'mcp__ustc_campus__bb_submit_assignment'
-    || toolName === 'mcp__ustc_campus__bb_submission_status';
-  const syncedPlan = !isError && !isLoading && data?.state === 'verified'
-    ? isBb ? data.id : (toolName === 'campus_submit_youth_action' || toolName === 'campus_submit_library_booking' || toolName === 'campus_submit_hs_library')
-      ? data.plan?.planId ?? data.planId : null
-    : null;
+  const tool = toolName.replace(/^mcp__ustc_campus__/, '');
+  const syncedPlan = !isError && !isLoading && data?.state === 'verified' ? data.plan?.planId ?? data.planId ?? null : null;
   useEffect(() => {
     if (syncedPlan) triggerAgendaRefresh();
   }, [syncedPlan]);
@@ -686,8 +677,8 @@ export function ReceiptToolCard(props) {
   if (isLoading && !data) {
     return (
       <CardShell
-        icon={<CheckIcon size={18} />}
-        title={RECEIPT_TITLES[toolName] ?? '正在提交并核对官方回执…'}
+        icon={<InfoIcon size={18} />}
+        title={RECEIPT_TITLES[tool] ?? '正在提交并核对官方回执…'}
         loading
         rawPayload={parsed}
       />
@@ -698,7 +689,7 @@ export function ReceiptToolCard(props) {
     return (
       <CardShell
         icon={<InfoIcon size={18} />}
-        title={RECEIPT_TITLES[toolName] ?? '校务操作回执'}
+        title={RECEIPT_TITLES[tool] ?? '校务操作回执'}
         badge={<MdBadge tone="error">失败</MdBadge>}
         rawPayload={parsed}
       >
@@ -707,24 +698,21 @@ export function ReceiptToolCard(props) {
     );
   }
 
+  // A tick means the official record was verified; every other state is still open.
+  const verified = data.state === 'verified';
   const stMeta = RECEIPT_STATE_META[data.state] ?? { label: data.state ?? '已返回', tone: 'neutral' };
   const details = [];
 
-  if (isBb) {
-    if (data.assignment?.title) details.push(`作业：${data.assignment.title}`);
-    if (data.preparation?.receipt?.attemptId) details.push(`官方提交编号：${data.preparation.receipt.attemptId}`);
-    if (data.preparation?.receipt?.attachmentCount != null) details.push(`附件数：${data.preparation.receipt.attachmentCount}`);
-    if (data.preparation?.receipt?.submittedAt) details.push(`提交时间：${data.preparation.receipt.submittedAt}`);
-  } else if (toolName === 'campus_submit_library_booking') {
+  if (tool === 'campus_submit_library_booking') {
     if (data.plan?.resource?.devName) details.push(`空间：${data.plan.resource.devName}`);
     if (data.plan?.begin && data.plan?.end) details.push(`时段：${data.plan.begin} – ${data.plan.end}`);
     if (data.reservation?.id) details.push(`官方记录编号：${data.reservation.id}`);
-  } else if (toolName === 'campus_submit_hs_library') {
+  } else if (tool === 'campus_submit_hs_library') {
     const room = data.plan?.roomCode ?? data.plan?.resourceName ?? data.reservation?.resourceName;
     if (room) details.push(`空间：${room}`);
     if (data.plan?.date) details.push(`时段：${data.plan.date} ${[data.plan.startTime, data.plan.endTime].filter(Boolean).join('–')}`);
     if (data.reservation?.appointmentId) details.push(`官方记录编号：${data.reservation.appointmentId}`);
-  } else if (toolName === 'campus_submit_youth_action') {
+  } else if (tool === 'campus_submit_youth_action') {
     if (data.plan?.title) details.push(`活动：${data.plan.title}`);
     if (data.plan?.action) details.push(`操作：${data.plan.action === 'enroll' ? '报名二课' : '取消报名'}`);
     if (data.plan?.holdStart) details.push(`时间：${data.plan.holdStart}`);
@@ -733,8 +721,8 @@ export function ReceiptToolCard(props) {
 
   return (
     <CardShell
-      icon={<CheckIcon size={18} />}
-      title={RECEIPT_TITLES[toolName] ?? '校务操作回执'}
+      icon={verified ? <CheckIcon size={18} /> : <InfoIcon size={18} />}
+      title={RECEIPT_TITLES[tool] ?? '校务操作回执'}
       badge={<MdBadge tone={stMeta.tone}>{stMeta.label}</MdBadge>}
       action={<ReviewButton review={data.review} />}
       rawPayload={parsed}
@@ -749,6 +737,254 @@ export function ReceiptToolCard(props) {
         <div className="uc-tool-sub uc-tabular" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           {details.map((line, idx) => <div key={idx}>{line}</div>)}
         </div>
+      ) : null}
+    </CardShell>
+  );
+}
+
+/* ==========================================================================
+   5. Planner Query Cards
+   ========================================================================== */
+
+const PAGE_SIZE = 6;
+
+const PLANNER_STATUS_TONES = {
+  '校方已提交': 'success',
+  '本地完成，未核实提交': 'warning',
+  '提交待核对': 'warning',
+  '已有草稿': 'secondary',
+  '截止': 'secondary',
+  '待提交': 'primary',
+  '待完成': 'neutral'
+};
+
+const PLANNER_STATE_LABELS = { invalid: '参数有误', not_connected: '未登录', unavailable: '暂不可用' };
+const PLANNER_STATE_FALLBACKS = {
+  invalid: '查询参数有误，请检查日期、时间和数量。',
+  not_connected: '请先在校园页登录学校账号。',
+  unavailable: '暂时无法查询，请确认已登录学校账号后重试。'
+};
+
+const plannerStatusTone = (status) => PLANNER_STATUS_TONES[status] ?? 'neutral';
+const plannerStateTone = (state) => (state === 'invalid' || state === 'not_connected' ? 'warning' : 'error');
+const plannerToolKey = (toolName) => Object.keys(PLANNER_TOOLS).find((key) => toolName === key || toolName.endsWith(`__${key}`));
+
+function formatFetchedAt(value) {
+  if (!Number.isFinite(value)) return '';
+  return `${shIsoDate(value).slice(5)} ${shClock(value)}`;
+}
+
+function timeText(item) {
+  const start = item?.startTime;
+  const end = item?.endTime;
+  if (!start) return end ?? '';
+  if (item.endDate && item.endDate !== item.date) return `${start} 至 ${item.endDate} ${end}`;
+  return end && end !== start ? `${start}–${end}` : start;
+}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function dayText(date) {
+  if (typeof date !== 'string' || !date) return '未注明日期';
+  return ISO_DATE.test(date) ? `${date} ${weekdayZh(date)}`.trim() : date;
+}
+
+function groupByDate(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = typeof row?.date === 'string' && row.date ? row.date : '未注明日期';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  return [...groups.entries()];
+}
+
+const rangeSubtitle = (data) => (data.from && data.through ? `${data.from} 至 ${data.through}` : undefined);
+
+function PlannerRow({ title, lines = [], badges = [] }) {
+  const details = lines.filter(Boolean);
+  return (
+    <div className="uc-tool-item">
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={{ fontWeight: 500 }}>{title}</div>
+        {details.length ? <div className="uc-tool-sub uc-tabular">{details.join(' · ')}</div> : null}
+      </div>
+      {badges.filter((badge) => badge?.label).map((badge, idx) => (
+        <MdBadge key={`${badge.label}-${idx}`} tone={badge.tone ?? 'neutral'}>{badge.label}</MdBadge>
+      ))}
+    </div>
+  );
+}
+
+function DateGroup({ date, children }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <div className="uc-tabular" style={DATE_HEADING_STYLE}>{dayText(date)}</div>
+      {children}
+    </div>
+  );
+}
+
+function AgendaBody({ rows, empty }) {
+  if (!rows.length) return <div className="uc-tool-sub">{empty}</div>;
+  return groupByDate(rows).map(([date, list]) => (
+    <DateGroup key={date} date={date}>
+      {list.map((item, idx) => {
+        const time = timeText(item);
+        const due = item.kind === 'assignment' || item.status === '截止';
+        return (
+          <PlannerRow
+            key={`${date}-${idx}`}
+            title={item.title ?? '未命名事项'}
+            lines={[[
+              due && time ? `截止 ${time}` : time || '全天',
+              item.location,
+              item.source
+            ].filter(Boolean).join(' · ')]}
+            badges={[{
+              label: item.status ?? KIND_LABELS[item.kind] ?? '事项',
+              tone: item.status ? plannerStatusTone(item.status) : 'secondary'
+            }]}
+          />
+        );
+      })}
+    </DateGroup>
+  ));
+}
+
+function AssignmentBody({ rows, empty }) {
+  if (!rows.length) return <div className="uc-tool-sub">{empty}</div>;
+  return rows.map((row, idx) => (
+    <PlannerRow
+      key={idx}
+      title={row.title ?? '未命名作业'}
+      lines={[row.date ? `${dayText(row.date)} 截止 ${row.startTime ?? ''}`.trim() : '未注明截止时间']}
+      badges={[{ label: row.status ?? '提交待核对', tone: plannerStatusTone(row.status) }]}
+    />
+  ));
+}
+
+const PLANNER_TOOLS = {
+  campus_agenda: {
+    title: '综合日程', loading: '正在汇总日程…', empty: '该区间没有课程、考试、二课、预约或作业。',
+    icon: CalendarIcon, body: AgendaBody, subtitle: rangeSubtitle
+  }
+};
+
+function IncompleteSources({ sources }) {
+  const pending = (Array.isArray(sources) ? sources : [])
+    .filter((source) => source && typeof source === 'object' && source.complete !== true);
+  if (!pending.length) return null;
+  return (
+    <div className="uc-chip-row">
+      {pending.map((source, idx) => {
+        const at = formatFetchedAt(source.fetchedAt);
+        return (
+          <MdBadge key={`${source.name}-${idx}`} tone="warning" className="uc-tabular">
+            {`${source.name ?? '数据源'}未完整${at ? ` · ${at}` : ''}`}
+          </MdBadge>
+        );
+      })}
+    </div>
+  );
+}
+
+function PagerFooter({ items, total, offset, truncated, nextOffset, showAll, onToggle }) {
+  const count = items.length;
+  const start = (Number.isFinite(offset) ? offset : 0) + 1;
+  const all = Number.isFinite(total) ? total : count;
+  const rest = all - start + 1 - count;
+  const paged = truncated === true || start > 1;
+  return (
+    <>
+      {count > PAGE_SIZE ? (
+        <div>
+          <MdButton variant="text" size="sm" onClick={onToggle}>
+            {showAll ? '收起' : `查看全部 ${count} 项`}
+          </MdButton>
+        </div>
+      ) : null}
+      {count && paged ? (
+        <div className="uc-tool-sub uc-tabular">
+          {`显示第 ${start}–${start + count - 1} 项，共 ${all} 项`}
+          {truncated === true && rest > 0
+            ? `；其余 ${rest} 项未返回，可让 AI 从第 ${Number.isFinite(nextOffset) ? nextOffset + 1 : start + count} 项继续查询`
+            : ''}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+export function PlannerToolCard(props) {
+  const parsed = parseToolCallProps(props);
+  const { phase, toolName, data, rawText, isError, errorText } = parsed;
+  const meta = PLANNER_TOOLS[plannerToolKey(toolName)] ?? {
+    title: '校园查询', loading: '正在查询…', empty: '没有匹配的记录。', icon: InfoIcon, body: AssignmentBody
+  };
+  const [showAll, setShowAll] = useState(false);
+  const Icon = meta.icon;
+  const Body = meta.body;
+  const isLoading = phase === 'preparing' || phase === 'start';
+
+  if (isLoading && !data) {
+    return <CardShell icon={<Icon size={18} />} title={meta.loading} loading rawPayload={parsed} />;
+  }
+
+  if (isError || !data || typeof data !== 'object') {
+    return (
+      <CardShell
+        icon={<Icon size={18} />}
+        title={meta.title}
+        badge={<MdBadge tone={isError ? 'error' : 'neutral'}>{isError ? '异常' : '摘要'}</MdBadge>}
+        rawPayload={parsed}
+      >
+        <div className="uc-tool-sub">{errorText || rawText || '未返回结构化数据'}</div>
+      </CardShell>
+    );
+  }
+
+  const items = Array.isArray(data.items) ? data.items : [];
+  const visible = showAll ? items : items.slice(0, PAGE_SIZE);
+  const usable = data.state === 'ok' || data.state === 'partial';
+  const incomplete = usable && data.complete === false;
+
+  return (
+    <CardShell
+      icon={<Icon size={18} />}
+      title={meta.title}
+      subtitle={meta.subtitle?.(data)}
+      badge={usable
+        ? <MdBadge tone={incomplete ? 'warning' : 'primary'} className="uc-tabular">{`${items.length} 项${incomplete ? ' · 未完整' : ''}`}</MdBadge>
+        : <MdBadge tone={plannerStateTone(data.state)}>{PLANNER_STATE_LABELS[data.state] ?? data.state ?? '待处理'}</MdBadge>}
+      action={<ReviewButton review={data.review} />}
+      rawPayload={parsed}
+    >
+      {!usable ? (
+        <MdStatusBanner tone={plannerStateTone(data.state)}>
+          {data.message || PLANNER_STATE_FALLBACKS[data.state] || '暂时无法查询，请稍后重试。'}
+        </MdStatusBanner>
+      ) : null}
+      {incomplete && data.message ? <MdStatusBanner tone="warning">{data.message}</MdStatusBanner> : null}
+
+      <IncompleteSources sources={data.sources} />
+      {data.syncIssues?.map(issue => <div className="uc-tool-sub" key={issue.source+issue.code}>{issue.label}：{issue.message}（{issue.code}）</div>)}
+
+      {usable ? (
+        <>
+          <div className="uc-tool-list">
+            <Body data={data} rows={visible} empty={incomplete ? '已核对的数据中暂未找到匹配记录。' : meta.empty} />
+          </div>
+          <PagerFooter
+            items={items}
+            total={data.total}
+            offset={data.offset}
+            truncated={data.truncated}
+            nextOffset={data.nextOffset}
+            showAll={showAll}
+            onToggle={() => setShowAll((value) => !value)}
+          />
+        </>
       ) : null}
     </CardShell>
   );

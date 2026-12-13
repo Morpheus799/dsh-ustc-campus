@@ -205,6 +205,7 @@ export function SchoolAccountDialog({
     try {
       const res = await campusApi('school-logout');
       onStatusUpdate?.(res);
+      onAccountChanged?.();
       setConfirmAction(null);
       setStatusBanner(
         res.credentialsRemoved && res.cookiesCleared
@@ -212,7 +213,6 @@ export function SchoolAccountDialog({
           : { tone: 'warning', text: '登录已停用，但凭据或 Cookie 未完全清理，请先重试退出再卸载。' }
       );
       await loadCredStatus();
-      onAccountChanged?.();
     } catch (err) {
       setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {

@@ -13,8 +13,6 @@ import {
   AccountIcon,
   BusIcon,
   CalendarIcon,
-  ChevronRightIcon,
-  ExternalLinkIcon,
   RefreshIcon,
   SwapIcon
 } from './icons.jsx';
@@ -28,52 +26,28 @@ import {
 } from './ui.jsx';
 import { TrainingPlanDialog } from './TrainingPlanDialog.jsx';
 
+import gradesMark from './marks/grades.png';
+import planMark from './marks/plan.png';
+import mineMark from './marks/mine.png';
+import reviewsMark from './marks/reviews.png';
+import shelfMark from './marks/shelf.png';
+import timetableMark from './marks/timetable.png';
+import blackboardMark from './marks/blackboard.png';
+import youthMark from './marks/youth.png';
+import westMark from './marks/west.png';
+import hightechMark from './marks/high-tech.png';
+import officeMark from './marks/office.png';
+
 const QUICK_LINKS = [
-  {
-    title: '我的科大网页版',
-    desc: '第三方校园服务导航',
-    url: 'https://wdkd.feixu.site/'
-  },
-  {
-    title: 'USTC 评课社区',
-    desc: '第三方课程评价与教师检索',
-    url: 'https://icourse.club/'
-  },
-  {
-    title: '也西书架',
-    desc: '公开课程资料与往年试卷索引',
-    url: 'https://twinjades.github.io/USTC_Study_Materials_Navigation/'
-  },
-  {
-    title: '教务课表系统',
-    desc: '官方选课、个人课表与成绩单',
-    url: 'https://jw.ustc.edu.cn/for-std/course-table'
-  },
-  {
-    title: 'Blackboard 教学平台',
-    desc: '课程课件、公告与作业提交',
-    url: 'https://www.bb.ustc.edu.cn/'
-  },
-  {
-    title: '青春科大（第二课堂）',
-    desc: '二课活动报名、学时与志愿记录',
-    url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/'
-  },
-  {
-    title: '西区图书馆空间预约',
-    desc: '西区研讨室与学习空间预约',
-    url: 'https://ic.lib.ustc.edu.cn/'
-  },
-  {
-    title: '高新园区图书馆预约',
-    desc: '高新图书馆研讨室与座位预约',
-    url: 'https://hs.lib.ustc.edu.cn/'
-  },
-  {
-    title: '教务办事指南',
-    desc: '缓考、补考、成绩单与在读证明',
-    url: 'https://www.teach.ustc.edu.cn/service/svc-student/'
-  }
+  { title: '我的科大', mark: mineMark, url: 'https://wdkd.feixu.site/' },
+  { title: '评课社区', mark: reviewsMark, url: 'https://icourse.club/' },
+  { title: '也西书架', mark: shelfMark, url: 'https://twinjades.github.io/USTC_Study_Materials_Navigation/' },
+  { title: '教务课表', mark: timetableMark, url: 'https://jw.ustc.edu.cn/for-std/course-table' },
+  { title: 'Blackboard', mark: blackboardMark, url: 'https://www.bb.ustc.edu.cn/' },
+  { title: '青春科大', mark: youthMark, url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/' },
+  { title: '西区图书馆', mark: westMark, url: 'https://ic.lib.ustc.edu.cn/' },
+  { title: '高新图书馆', mark: hightechMark, url: 'https://hs.lib.ustc.edu.cn/' },
+  { title: '教务指南', mark: officeMark, url: 'https://www.teach.ustc.edu.cn/service/svc-student/' }
 ];
 
 function formatCountdown(diffMin) {
@@ -135,12 +109,18 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
   );
 }
 
+const fetchedTime = value => new Date(value).toLocaleString('zh-CN', {
+  timeZone: 'Asia/Shanghai', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false
+});
+
 function ShuttleSection({ active, onReportFault }) {
   const [fromCampus, setFromCampus] = useState('东区');
   const [toCampus, setToCampus] = useState('西区');
   const [date, setDate] = useState(() => shIsoDate());
   const [manualScheduleType, setManualScheduleType] = useState(null);
-  const [data, setData] = useState(null);
+  const [result, setData] = useState(null);
+  const selection = [fromCampus, toCampus, date, manualScheduleType].join('|');
+  const data = result?.selection === selection ? result.value : null;
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [errorFault, setErrorFault] = useState(null);
@@ -159,14 +139,14 @@ function ShuttleSection({ active, onReportFault }) {
     shuttleCtrlRef.current?.abort();
   }, []);
 
-  const queryShuttle = useCallback(async () => {
+  const queryShuttle = useCallback(async (force = false) => {
     const seq = ++shuttleSeqRef.current;
     shuttleCtrlRef.current?.abort();
     setSelectedDep(null);
+    setData(null);
     if (fromCampus === toCampus) {
       shuttleCtrlRef.current = null;
       setLoading(false);
-      setData(null);
       setErrorMsg('起点和终点不能是同一校区');
       setErrorFault(null);
       return;
@@ -181,10 +161,11 @@ function ShuttleSection({ active, onReportFault }) {
         fromCampus,
         toCampus,
         date,
+        force,
         ...(manualScheduleType ? { scheduleType: manualScheduleType } : {})
       }, controller.signal);
       if (controller.signal.aborted || seq !== shuttleSeqRef.current) return;
-      setData(res);
+      setData({selection, value:res});
     } catch (err) {
       if (controller.signal.aborted || seq !== shuttleSeqRef.current) return;
       setErrorMsg(err.message);
@@ -230,8 +211,7 @@ function ShuttleSection({ active, onReportFault }) {
   };
 
   const transferNotice = data?.state === 'ok' && data?.transferNotice ? data.transferNotice : '';
-  const showStaleNote = Boolean(data?.stale && data?.error);
-  const showFooter = Boolean(transferNotice) || showStaleNote || Boolean(data?.isVacationMonth);
+  const showFooter = Boolean(transferNotice) || Boolean(data?.isVacationMonth);
 
   return (
     <section className="uc-surface-card" aria-label="校园班车速查">
@@ -242,7 +222,7 @@ function ShuttleSection({ active, onReportFault }) {
         </h2>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {data?.source?.url ? <SafeLink href={data.source.url}>官方时刻表</SafeLink> : null}
-          <MdIconButton label="刷新班车时刻" disabled={loading} onClick={() => void queryShuttle()}>
+          <MdIconButton label="刷新班车时刻" disabled={loading} onClick={() => void queryShuttle(true)}>
             <RefreshIcon size={17} className={loading ? 'uc-icon-spin' : ''} />
           </MdIconButton>
         </div>
@@ -304,6 +284,8 @@ function ShuttleSection({ active, onReportFault }) {
         </MdStatusBanner>
       ) : null}
 
+      {data?.source?.fetchedAt ? <small className="uc-muted">{data.stale ? '沿用缓存' : '时刻表读取于'} {fetchedTime(data.source.fetchedAt)}</small> : null}
+      {data?.warnings?.map((w,i) => <MdStatusBanner key={i} tone="warning">{w.message ?? String(w)}</MdStatusBanner>)}
       {/* Next Departure Highlight */}
       {data?.state === 'ok' && isToday ? (
         <div className="uc-shuttle-next-card">
@@ -422,9 +404,7 @@ function ShuttleSection({ active, onReportFault }) {
       {showFooter ? (
         <div className="uc-shuttle-footer">
           <span className="uc-shuttle-note uc-muted">
-            {[transferNotice, showStaleNote ? '暂用上次缓存' : '']
-              .filter(Boolean)
-              .join(' · ')}
+            {transferNotice}
           </span>
           {data?.isVacationMonth ? (
             <span className="uc-shuttle-vacation uc-muted">寒暑假以公告为准</span>
@@ -663,7 +643,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
     ctrlRef.current?.abort();
   }, []);
 
-  const loadExams = useCallback(async () => {
+  const loadExams = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
     ctrlRef.current?.abort();
     const controller = new AbortController();
@@ -676,6 +656,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
     try {
       const res = await campusApi('school-exams', {
         from: today,
+        force,
         through: addDaysIso(today, 180)
       }, controller.signal);
       if (controller.signal.aborted || seq !== seqRef.current) return;
@@ -717,7 +698,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <SafeLink href="https://jw.ustc.edu.cn/for-std/exam-arrange">教务考试页</SafeLink>
           {isConnected ? (
-            <MdIconButton label="刷新考试安排" disabled={loading} onClick={() => void loadExams()}>
+            <MdIconButton label="刷新考试安排" disabled={loading} onClick={() => void loadExams(true)}>
               <RefreshIcon size={17} className={loading ? 'uc-icon-spin' : ''} />
             </MdIconButton>
           ) : null}
@@ -746,6 +727,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
           ) : null}
           {loading ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
 
+          {examsData?.checkedAt && <small className="uc-muted">{errorMsg ? '沿用缓存' : '查询于'} {fetchedTime(examsData.checkedAt)}</small>}
           {examsData?.warnings?.length ? (
             examsData.warnings.map((w, i) => (
               <MdStatusBanner key={i} tone="warning">{w}</MdStatusBanner>
@@ -795,14 +777,11 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
   );
 }
 
-function QuickLinkContent({ title, desc, external }) {
+function QuickLinkContent({ title, mark }) {
   return (
     <>
-      <span className="uc-quick-link-text">
-        <span className="uc-quick-link-title">{title}</span>
-        <span className="uc-quick-link-desc">{desc}</span>
-      </span>
-      {external ? <ExternalLinkIcon size={16} /> : <ChevronRightIcon size={16} />}
+      <span className="uc-quick-mark"><img width="40" height="40" src={mark} alt="" /></span>
+      <span>{title}</span>
     </>
   );
 }
@@ -815,10 +794,10 @@ function PersonalAcademicsSection({ onOpenGrades, onOpenPlan }) {
       </div>
       <div className="uc-quick-links">
         <button type="button" className="uc-quick-link-card" onClick={onOpenGrades} aria-haspopup="dialog">
-          <QuickLinkContent title="成绩与绩点" desc="查看成绩单与学期汇总" />
+          <QuickLinkContent title="成绩与绩点" mark={gradesMark} />
         </button>
         <button type="button" className="uc-quick-link-card" onClick={onOpenPlan} aria-haspopup="dialog">
-          <QuickLinkContent title="培养方案进度" desc="读取本人教务方案，按模块查看修读要求" />
+          <QuickLinkContent title="培养方案进度" mark={planMark} />
         </button>
       </div>
     </section>
@@ -840,7 +819,7 @@ function ExternalLinksSection() {
             rel="noopener noreferrer"
             className="uc-quick-link-card"
           >
-            <QuickLinkContent title={item.title} desc={item.desc} external />
+            <QuickLinkContent title={item.title} mark={item.mark} />
           </a>
         ))}
       </div>

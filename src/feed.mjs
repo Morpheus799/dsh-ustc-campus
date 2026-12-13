@@ -9,6 +9,7 @@ import {
 } from './public-fetch.mjs';
 import { createRecommender } from './recommender.mjs';
 import { mapLimited } from './concurrency.mjs';
+import { blocksTime } from './planning.mjs';
 import { makeFault } from './faults.mjs';
 
 /**
@@ -1102,7 +1103,8 @@ function normalizeAgenda(agenda) {
     const start = toEpoch(entry.start);
     if (start == null) continue;
     const end = toEpoch(entry.end);
-    result.push({ start, end: end == null || end < start ? start : end });
+    if (!blocksTime(entry)) continue;
+    result.push({ id:entry.id, start, end: end == null || end < start ? start : end });
   }
   return result;
 }
@@ -1151,11 +1153,12 @@ function coverageCovers(interval, coverage) {
 function overlapsAgenda(item, agenda) {
   const interval = occupiedInterval(item.start, item.end);
   if (!interval || agenda.length === 0) return false;
-  return agenda.some((entry) => intervalsConflict(interval, occupiedInterval(entry.start, entry.end)));
+  return agenda.some(entry => (!entry.id || (entry.id !== item.id && (!item.youthItemId || entry.id !== 'youth_' + item.youthItemId)))
+    && intervalsConflict(interval, occupiedInterval(entry.start, entry.end)));
 }
 
 function itemDateEpoch(item) {
-  return item.start ?? dayEpoch(item.date);
+  return item.start ?? dayEpoch(item.date ?? item.publishDate);
 }
 
 const ACTIVITY_CUE_RE = /(?:讲座|学术报告|报告会|论坛|沙龙|宣讲|宣介会|培训|工作坊|研讨会|大赛|竞赛|挑战杯|比武|比赛|运动会|音乐会|晚会|演出|放映会|观影|桌游|小聚|招新|招募|夏令营|寒期学校|暑期学校|打卡|马拉松|体验课|开放日|征集)/;
@@ -1203,7 +1206,7 @@ function computePast(item, nowMs) {
 
 function chronologicalRank(item) {
   if (itemKindOf(item) !== 'event') {
-    return item.date && dayEpoch(item.date) != null ? 2 : 4;
+    return dayEpoch(item.date ?? item.publishDate) != null ? 2 : 4;
   }
   if (item.start != null) return item.past ? 3 : 0;
   if (item.date && dayEpoch(item.date) != null) return item.past ? 3 : 1;
@@ -1273,7 +1276,8 @@ function publicItem(item, interests, agenda, nowMs, coverage, sourceMeta = null)
     requiresRegistration,
     title: item.title,
     url: item.url,
-    date: item.date ?? null,
+    ...(intent === 'activity' && meta?.kind !== 'event' && item.start == null && item.source !== 'youth-enrolling'
+      ? { date: null, publishDate: item.date ?? null } : { date: item.date ?? null }),
     time: item.time ?? null,
     location: item.location ?? null,
     start: item.start ?? null,
@@ -1430,7 +1434,7 @@ export function createFeed(options = {}) {
       });
     }
 
-    if (lastAttempt > 0 && now() - lastAttempt < RETRY_AFTER_FAILURE_MS) {
+    if (!force && lastAttempt > 0 && now() - lastAttempt < RETRY_AFTER_FAILURE_MS) {
       // A non-force refresh (including the tool path) must not hammer a source
       // that just failed.  An explicit {force:true} still bypasses this.
       return Promise.resolve({

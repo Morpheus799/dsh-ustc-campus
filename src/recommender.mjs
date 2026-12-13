@@ -560,7 +560,7 @@ export function extractItemFeatures(item, sourceMeta = null, { wantDedup = true 
     rawHaystack,
     deadlineMs: rankingDate(item?.deadline),
     publishMs: item?.publishDate ? rankingDate(item.publishDate) : null,
-    dateMs: rankingDate(item?.date)
+    dateMs: rankingDate(item?.date ?? item?.publishDate)
   };
 }
 

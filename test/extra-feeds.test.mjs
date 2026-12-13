@@ -167,14 +167,16 @@ test('official notice feeds parse their real list markup without becoming events
 
   const ustc = byTitle('节能减排创新大赛颁奖典礼');
   assert.equal(ustc.source, 'ustc');
-  assert.equal(ustc.date, '2026-11-30');
+  assert.equal(ustc.date, null);
+  assert.equal(ustc.publishDate, '2026-11-30');
   assert.equal(
     ustc.url,
     'https://www.ustc.edu.cn/tzggcontent.jsp?urltype=news.NewsContentUrl&wbtreeid=1359&wbnewsid=26162'
   );
 
   const oldNotice = byTitle('RoboGame');
-  assert.equal(oldNotice.date, '2026-09-30');
+  assert.equal(oldNotice.date, null);
+  assert.equal(oldNotice.publishDate, '2026-09-30');
 
   const youth = byTitle('自强之星');
   assert.equal(youth.source, 'youth');
@@ -195,7 +197,8 @@ test('official notice feeds parse their real list markup without becoming events
 
   const library = byTitle('VOSviewer');
   assert.equal(library.source, 'library');
-  assert.equal(library.date, '2026-11-27');
+  assert.equal(library.date, null);
+  assert.equal(library.publishDate, '2026-11-27');
   assert.match(library.reason, /校园新闻/);
 
   const lecture = byTitle('AI 时代的学术道德');
@@ -239,6 +242,61 @@ test('official notice feeds parse their real list markup without becoming events
   assert.equal(cyber.title, '合成网安学院通知');
   assert.equal(byTitle('合成科研突破成果').source, 'news-research');
   assert.equal(byTitle('合成信院通知公告').source, 'sist');
+});
+
+test('a lecture-shaped notice keeps only its publish date, while real events keep their event date', async () => {
+  const { feed } = await readyFeed();
+  const result = feed.query();
+
+  const lectureNotice = result.items.find((item) => item.title.includes('刘红运'));
+  assert.ok(lectureNotice);
+  assert.equal(lectureNotice.source, 'ustc');
+  assert.equal(lectureNotice.intent, 'activity');
+  assert.equal(lectureNotice.start, null);
+  assert.equal(lectureNotice.date, null);
+  assert.equal(lectureNotice.publishDate, '2026-11-27');
+  assert.deepEqual(Object.keys(lectureNotice).sort(), [...ITEM_KEYS, 'publishDate'].sort());
+
+  // A plain notice is not an activity, so its publication date stays the date.
+  const plainNotice = result.items.find((item) => item.title.includes('学工例会'));
+  assert.ok(plainNotice);
+  assert.equal(plainNotice.date, '2026-12-02');
+  assert.equal('publishDate' in plainNotice, false);
+
+  // An event source with a real start time keeps the date it parsed.
+  const event = result.items.find((item) => item.title.includes('Coding Agent'));
+  assert.ok(event);
+  assert.equal(event.date, '2026-12-04');
+  assert.equal('publishDate' in event, false);
+
+  feed.close();
+});
+
+test('an explicit force refresh re-reads the sources inside the failure back-off', async () => {
+  let now = NOW;
+  const made = await readyFeed({ now: () => now });
+  const { feed, routes, fetchImpl } = made;
+
+  const afterFirst = fetchImpl.calls.length;
+  await feed.refresh();
+  assert.equal(fetchImpl.calls.length, afterFirst, 'a fresh feed is not re-read without force');
+
+  routes[FEED_SOURCES.ustc.url] = new TypeError('fetch failed');
+  const failed = await feed.refresh({ force: true });
+  assert.ok(failed.sources.find((source) => source.id === 'ustc').error);
+
+  const afterFailure = fetchImpl.calls.length;
+  await feed.refresh();
+  assert.equal(fetchImpl.calls.length, afterFailure, 'a failed source backs off without force');
+
+  routes[FEED_SOURCES.ustc.url] = { body: fixture('ustc-notice.html') };
+  const forced = await feed.refresh({ force: true });
+  assert.ok(fetchImpl.calls.length > afterFailure, 'force must go back to the source');
+  const ustc = forced.sources.find((source) => source.id === 'ustc');
+  assert.equal(ustc.error, null);
+  assert.ok(feed.query({ source: 'ustc' }).items.length > 0);
+
+  feed.close();
 });
 
 test('library lecture details are fetched sequentially with a hard limit', async () => {

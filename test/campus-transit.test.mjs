@@ -912,3 +912,53 @@ test('maps 中校区 to nearest hubs for 高新园区/南区 and explains walk f
   assert.doesNotMatch(midToTaihuSunday.message, /未列出从\s*中区/);
   assert.match(midToTaihuSunday.message, /东区/);
 });
+
+test('an explicit force re-reads a fresh timetable, and a failed forced read keeps the last good page', async () => {
+  const calls = [];
+  const state = { mode: 'ok', page: WORKDAY_EAST };
+  const fetchImpl = async (url) => {
+    calls.push(String(url));
+    if (state.mode === 'network') {
+      const error = new Error('getaddrinfo ENOTFOUND weixine.ustc.edu.cn');
+      error.code = 'ENOTFOUND';
+      throw error;
+    }
+    return response(state.page);
+  };
+  const time = clock();
+  const transit = createCampusTransit({ fetch: fetchImpl, now: time.now });
+  const query = { fromCampus: '东区', toCampus: '西区', date: '2026-12-04', scheduleType: 'workday' };
+
+  const first = await transit.read(query);
+  assert.equal(first.state, 'ok');
+  assert.equal(first.cached, false);
+  assert.equal(calls.length, 1);
+
+  time.advance(5 * MINUTE);
+  const warm = await transit.read(query);
+  assert.equal(warm.cached, true);
+  assert.equal(warm.stale, false);
+  assert.equal(calls.length, 1, 'a fresh page is not re-read without force');
+
+  state.page = page({ week: '工作日', routes: [route(['东区', '北区', '西区'], ['6:10'])] });
+  time.advance(MINUTE);
+  const forced = await transit.read({ ...query, force: true });
+  assert.equal(forced.state, 'ok');
+  assert.equal(forced.cached, false);
+  assert.equal(forced.stale, false);
+  assert.equal(calls.length, 2, 'force must go back to the official page');
+  assert.deepEqual(forced.departures.map((departure) => departure.time), ['06:10']);
+  assert.ok(forced.source.fetchedAt > first.source.fetchedAt);
+
+  state.mode = 'network';
+  time.advance(MINUTE);
+  const failed = await transit.read({ ...query, force: true });
+  assert.equal(failed.state, 'ok');
+  assert.equal(failed.cached, true);
+  assert.equal(failed.stale, true);
+  assert.equal(failed.errorCode, 'NETWORK');
+  assert.equal(calls.length, 3, 'a forced read still asks the source');
+  assert.deepEqual(failed.departures.map((departure) => departure.time), ['06:10']);
+  assert.ok(failed.warnings.some((warning) => warning.code === 'stale_cache'));
+});
+

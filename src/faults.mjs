@@ -17,6 +17,38 @@ export const FAULT_CATEGORIES = Object.freeze([
   'internal'
 ]);
 
+export function timedOut(error) {
+  return error?.name === 'TimeoutError' || ['ETIMEDOUT','timeout','IPC_TIMEOUT'].includes(error?.code)
+    || /\btimeout\b.*exceeded|timed out/i.test(error?.message ?? '');
+}
+
+export const AGENDA_SOURCES = Object.freeze({
+  school:'教务课表', exams:'教务考试', youth:'已报名二课', assignments:'Blackboard 作业',
+  west:'西区图书馆', hs:'高新园区图书馆', desktop:'日程接口'
+});
+const AGENDA_CODES = Object.freeze({
+  bb_term_unrecognized:'门户课程缺少学期标记，无法筛选本学期作业。',
+  bb_roster_unmatched:'未能把门户课程与本学期教务选课对应，请核对课程列表。',
+  bb_current_term_unknown:'未能确定当前学期，未自动选择历史课程。',
+  bb_portal_empty:'未识别到门户课程列表，请核对门户页面。',
+  bb_agenda_unavailable:'未能读取作业列表。',
+  library_not_connected:'预约平台未连接，请打开平台核对登录状态后刷新。',
+  library_timeout:'读取预约超时，请稍后刷新。',
+  library_upstream:'预约平台未返回有效记录，请稍后刷新。',
+  library_incomplete:'只读到了部分预约，请核对官方记录。',
+  invalid_json:'日程接口未返回有效 JSON。', invalid_payload:'日程响应格式异常。',
+  school_network:'网络连接失败。', school_timeout:'查询超时。', school_unavailable:'暂时不可用。',
+  network_error:'网络连接失败。', request_timeout:'查询超时。', parse_error:'返回格式异常。',
+  http_5xx:'服务暂时不可用。', host_error:'本地服务异常。', upstream_error:'上游返回异常。',
+  unexpected_error:'查询异常。', incompatible:'数据格式不兼容。', date_mapping:'课表日期映射异常。',
+  incomplete:'数据不完整。', origin:'查询未返回预期页面。', agenda_unavailable:'同步失败，请稍后刷新。'
+});
+export function agendaDiagnostic(fault) {
+  const source = typeof fault?.source === 'string' && Object.hasOwn(AGENDA_SOURCES,fault.source) ? fault.source : 'desktop';
+  const code = typeof fault?.code === 'string' && Object.hasOwn(AGENDA_CODES,fault.code) ? fault.code : 'agenda_unavailable';
+  return {source, label:AGENDA_SOURCES[source], code, message:AGENDA_CODES[code]};
+}
+
 const FAULT_SET = new Set(FAULT_CATEGORIES);
 const CODE_RE = /^[a-z][a-z0-9_]{1,47}$/;
 
@@ -122,7 +154,7 @@ export function classifyError(error, fallbackCategory = 'internal') {
   const reason = String(error?.reason ?? '');
   const msg = String(error?.message ?? '');
 
-  if (code === 'IPC_TIMEOUT' || code === 'timeout' || code === 'ETIMEDOUT' || error?.name === 'TimeoutError') {
+  if (timedOut(error)) {
     return makeFault('timeout', 'request_timeout');
   }
   if (error?.name === 'AbortError') return null;

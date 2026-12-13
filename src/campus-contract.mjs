@@ -5,6 +5,14 @@
  */
 
 export const SERVER_NAME = 'dsh-ustc-campus-mcp';
+
+// West may need the full CAS redirect chain before the first API read.
+export function campusOperationTimeout(op, args) {
+  if (op === 'bb-submit') return 60_000;
+  if (op === 'campus_agenda' || op.startsWith('library-') || (op === 'bb-assignments' && args?.checkStatus === true)) return 45_000;
+  return 25_000;
+}
+
 export const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
 
 export const MAX_COUNT = 1_000_000;

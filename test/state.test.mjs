@@ -176,3 +176,33 @@ test('recommended activities use trusted school timetable and never accept a cli
   const disabled = campus.queryFeed(request, { schoolEntries: [exam], complete: true, fingerprint: 'verified' });
   assert.doesNotMatch(disabled.items.find(item => item.id === 'busy').reason, /与本机日程冲突/);
 });
+
+test('hiding a school occurrence is scoped to the account that hid it', t => {
+  const campus = openCampus(directory(t), { fetch: offline });
+  t.after(() => campus.close());
+  const schoolEntries = [{ id: 'school_shared', kind: 'course', title: '共享课程', date: '2026-12-04',
+    startTime: '10:00', endTime: '11:00' }];
+  const range = { from: '2026-12-04', through: '2026-12-04' };
+  const trusted = { schoolEntries, includeSchool: true };
+  const titles = () => campus.agenda(range, { schoolEntries }).entries.map(entry => entry.title);
+
+  campus.setFeedAccount('account-a');
+  assert.deepEqual(titles(), ['共享课程']);
+  assert.equal(campus.mutateItem({ action: 'remove', id: 'school_shared', date: '2026-12-04' }, trusted).status,
+    'hidden_imported');
+  assert.deepEqual(titles(), []);
+  assert.equal(campus.findItems({ id: 'school_shared' }, trusted).hidden.length, 1);
+
+  campus.setFeedAccount('account-b');
+  assert.deepEqual(titles(), ['共享课程'], 'another account still sees the same school row');
+  assert.deepEqual(campus.findItems({ id: 'school_shared' }, trusted).hidden, []);
+  assert.throws(() => campus.mutateItem({ action: 'restore', id: 'school_shared', date: '2026-12-04' }, trusted),
+    /找不到可恢复的日程/);
+
+  campus.setFeedAccount('account-a');
+  assert.deepEqual(titles(), []);
+  assert.equal(campus.mutateItem({ action: 'restore', id: 'school_shared', date: '2026-12-04' }, trusted).status,
+    'restored');
+  assert.deepEqual(titles(), ['共享课程']);
+});
+

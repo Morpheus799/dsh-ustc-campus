@@ -1,8 +1,5 @@
-import { createHash } from 'node:crypto';
-
 const COURSE = '_1_1';
 const CONTENT = '_2_1';
-const OLD_ATTEMPT = '_3_1';
 const NEW_ATTEMPT = '_4_1';
 const DUE = '2099年1月1日 下午11:59';
 const VIEW = `/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=${CONTENT}&mode=view&group_id=`;
@@ -10,8 +7,6 @@ const NEW_ATTEMPT_URL = `/webapps/assignment/uploadAssignment?action=newAttempt&
 const POST_URL = '/webapps/assignment/uploadAssignment?action=submit';
 const absolute = (path) => new URL(path, 'https://www.bb.ustc.edu.cn').href;
 const DOWNLOAD = `/webapps/assignment/download?course_id=${COURSE}&attempt_id=${NEW_ATTEMPT}&file_id=_5_1`;
-
-const sha = (value) => createHash('sha256').update(value).digest('hex');
 
 function coursePortal() {
   return `<html><body><a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">合成课程</a></body></html>`;
@@ -47,7 +42,7 @@ function formPage(due = DUE, contentId = CONTENT) {
     </div></body></html>`;
 }
 
-function historyPage(attempt, due = DUE) {
+function historyPage(due = DUE) {
   return `<html><body>
     <h1 id="pageTitleHeader">复查提交历史记录: 合成作业</h1>
     <div id="assignmentInfo"><h3>截止日期</h3><p>${due}</p></div>
@@ -73,17 +68,13 @@ function response({ html = '', body = Buffer.alloc(0), type = 'text/html; charse
 export function createFake({ assignmentIds } = {}) {
   const sim = {
     history: false,
-    attempt: null,
     formDue: DUE,
     posts: 0,
-    postBody: null,
     pickerPlaceholder: null,
     files: null,
     comment: '',
-    receiptWrong: false,
     views: 0,
     downloads: 0,
-    afterPost: false
   };
   const responsePromise = new Promise((resolve) => { sim.resolveResponse = resolve; });
 
@@ -156,13 +147,6 @@ export function createFake({ assignmentIds } = {}) {
           sim.comment = argument;
           return undefined;
         }
-        if (source.includes('newFile_FilePickerObject')) {
-          return sim.files.map((file) => ({
-            filename: file.name,
-            sizeBytes: file.buffer.length,
-            sha256: sha(file.buffer)
-          }));
-        }
         return undefined;
       },
       waitForResponse(predicate) {
@@ -200,15 +184,12 @@ export function createFake({ assignmentIds } = {}) {
           if (parsed.searchParams.get('action') === 'newAttempt') {
             return response({ html: formPage(sim.formDue) });
           }
-          if (sim.history) return response({ html: historyPage(sim.attempt, sim.formDue) });
+          if (sim.history) return response({ html: historyPage(sim.formDue) });
           return response({ html: formPage(sim.formDue, parsed.searchParams.get('content_id')) });
         }
         if (parsed.pathname === '/webapps/assignment/download') {
           sim.downloads += 1;
-          return response({
-            body: sim.receiptWrong ? Buffer.from('other') : Buffer.from('synthetic-submission'),
-            type: 'application/pdf'
-          });
+          return response({status:404});
         }
         return response({ status: 404, html: 'not found' });
       }
@@ -233,12 +214,10 @@ function makeRoute(request, sim, responsePromise) {
       handled = true;
       if (request.method() !== 'POST') return;
       sim.posts += 1;
-      sim.postBody = request.postDataBuffer();
       sim.history = true;
-      sim.attempt = NEW_ATTEMPT;
       const value = {
         url: () => absolute(POST_URL),
-        status: () => 200,
+        status: () => sim.postStatus ?? 200,
         request: () => ({ method: () => 'POST' })
       };
       sim.resolveResponse?.(value);
@@ -256,4 +235,4 @@ function makeRoute(request, sim, responsePromise) {
   };
 }
 
-export { COURSE, CONTENT, NEW_ATTEMPT, OLD_ATTEMPT, sha };
+export { COURSE, CONTENT };

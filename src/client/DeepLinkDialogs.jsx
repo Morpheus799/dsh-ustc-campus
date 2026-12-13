@@ -1,43 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { campusApi, campusUploadBb, faultOf, shIsoDate } from './api.mjs';
-import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
+import { campusApi, campusUploadBb, faultOf, shIsoDate, triggerAgendaRefresh } from './api.mjs';
+import { MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 import { FaultReportButton } from './FaultReportButton.jsx';
 
-const BB_STATES = {
-  ready: { label: '等待本人确认', tone: 'primary' },
-  executing: { label: '正在提交并核对', tone: 'primary' },
-  verified: { label: '已从 BB 核验提交', tone: 'success' },
-  stopped_before_write: { label: '未提交', tone: 'neutral' },
-  uncertain: { label: '提交状态待核实', tone: 'warning' }
-};
-
-function formatFileSize(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-}
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const RESULT_TONES = { submitted: 'success', uncertain: 'warning', stopped_before_write: 'info' };
 
 export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [statusMsg, setStatusMsg] = useState('');
-  const [statusTone, setStatusTone] = useState('info');
-  const [busyId, setBusyId] = useState(null);
+  const [failure, setFailure] = useState(null);
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
   const ctrlRef = useRef(null);
 
-  const loadRequests = useCallback(async (signal) => {
+  const loadRequest = useCallback(async (signal) => {
     setLoading(true);
     try {
       const all = await campusApi('bb-requests', {}, signal);
       if (signal?.aborted) return;
-      const rows = bbId ? all.filter((x) => x.id === bbId) : all;
-      setItems(rows);
+      setItems(all.filter((x) => x.id === bbId));
     } catch (err) {
-      if (!signal?.aborted) {
-        setStatusTone('error');
-        setStatusMsg(err.message);
-      }
+      if (!signal?.aborted) setFailure({ message: err.message, fault: faultOf(err) });
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -46,168 +30,113 @@ export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
   useEffect(() => {
     ctrlRef.current?.abort();
     if (!open) {
-      setStatusMsg('');
+      setItems([]);
+      setFailure(null);
+      setResult(null);
       return undefined;
     }
     const controller = new AbortController();
     ctrlRef.current = controller;
-    void loadRequests(controller.signal);
+    void loadRequest(controller.signal);
     return () => controller.abort();
-  }, [open, loadRequests]);
+  }, [open, loadRequest]);
 
-  const handleFreezeUpload = async (event, item) => {
+  const handleSubmit = async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
-    const filesInput = form.elements.namedItem('files');
-    const files = Array.from(filesInput?.files ?? []);
-    if (!files.length || files.length > 10 || files.reduce((s, f) => s + f.size, 0) > 50 * 1024 * 1024) {
-      setStatusTone('error');
-      setStatusMsg('请选择 1–10 个附件，总计最多 50 MiB');
+    const files = Array.from(form.elements.namedItem('files')?.files ?? []);
+    if (!files.length || files.length > 10 || files.reduce((sum, file) => sum + file.size, 0) > MAX_UPLOAD_BYTES) {
+      setFailure({ message: '请选择 1–10 个附件，总计最多 50 MiB' });
       return;
     }
     const body = new FormData(form);
-    body.set('id', item.id);
-    setBusyId(item.id);
-    setStatusMsg('');
+    setBusy(true);
+    setFailure(null);
     try {
-      await campusUploadBb(body);
-      await loadRequests();
-      setStatusTone('success');
-      setStatusMsg('附件已冻结准备。请回到原对话，说「提交刚准备的 BB 作业」。');
+      const submitted = await campusUploadBb(body);
+      setResult(submitted);
+      if (submitted?.state === 'submitted') triggerAgendaRefresh();
     } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
+      setFailure({ message: err.message, fault: faultOf(err) });
     } finally {
-      setBusyId(null);
+      setBusy(false);
     }
   };
 
-  const handleCheckStatus = async (id) => {
-    setBusyId(id);
-    setStatusMsg('');
-    try {
-      await campusApi('bb-status', { id });
-      await loadRequests();
-    } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
-    } finally {
-      setBusyId(null);
-    }
-  };
+  // Only a request that never reached Blackboard may be sent again from here;
+  // an uncertain outcome must not be retried, and a submitted one needs no form.
+  const showForm = !result || result.state === 'stopped_before_write';
 
   return (
     <MdDialog
       open={open}
-      onClose={() => { if (!busyId) onClose?.(); }}
-      closedBy={busyId ? 'none' : 'any'}
-      title="Blackboard 作业附件准备"
-      footer={<MdButton variant="tonal" disabled={Boolean(busyId)} onClick={onClose}>关闭</MdButton>}
+      onClose={() => { if (!busy) onClose?.(); }}
+      closedBy={busy ? 'none' : 'any'}
+      title="提交 Blackboard 作业"
+      footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>关闭</MdButton>}
     >
-      <p className="uc-muted" style={{ margin: 0 }}>
-        在此选好附件并冻结，然后回到对话让助手提交。最终确认与官方回执都在对话里完成。
-      </p>
-
-      {statusMsg ? <MdStatusBanner tone={statusTone}>{statusMsg}</MdStatusBanner> : null}
-      {loading && !items.length ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
-
-      {!loading && items.length === 0 ? (
-        <div className="uc-empty-state">
-          <span>{bbId ? '此作业请求已过期或不存在。' : '当前没有待准备的作业请求。可在对话中指定一份 BB 作业。'}</span>
+      {failure ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <MdStatusBanner tone="error">{failure.message}</MdStatusBanner>
+          <FaultReportButton fault={failure.fault} tool="desktop_bb_upload" onReportFault={onReportFault} />
         </div>
-      ) : (
-        items.map((item) => {
-          const prepared = item.preparation;
-          const stMeta = prepared ? (BB_STATES[prepared.state] ?? { label: '状态未知', tone: 'neutral' }) : null;
-          return (
-            <div key={item.id} className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                <strong style={{ fontSize: 'var(--md-sys-typescale-title-medium-size)' }}>
-                  {item.assignment?.title ?? '作业提交'}
-                </strong>
-                {stMeta ? <MdBadge tone={stMeta.tone}>{stMeta.label}</MdBadge> : null}
-              </div>
+      ) : null}
+      {loading || busy ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
+      {!loading && !failure && items.length === 0 ? (
+        <div className="uc-empty-state">
+          <span>此作业请求已过期或不存在。</span>
+        </div>
+      ) : null}
 
-              {item.assignment?.reviewUrl ? (
-                <div>
-                  <SafeLink href={item.assignment.reviewUrl}>在 Blackboard 查看该作业与提交记录</SafeLink>
-                </div>
-              ) : null}
-
-              {item.busy ? (
-                <MdStatusBanner tone="info">正在核对作业或回执，请勿重复操作。</MdStatusBanner>
-              ) : !prepared ? (
-                <form
-                  method="post"
-                  action="/api/ustc-campus"
-                  encType="multipart/form-data"
-                  onSubmit={(e) => void handleFreezeUpload(e, item)}
-                  style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
-                >
-                  <label className="uc-field">
-                    <span className="uc-field-label">作业附件（必选，最多 10 个，总计 50 MiB）</span>
-                    <input type="file" name="files" required multiple className="uc-input" style={{ padding: 6 }} />
-                  </label>
-                  <label className="uc-field">
-                    <span className="uc-field-label">附言（可选）</span>
-                    <textarea name="comment" maxLength={10000} className="uc-textarea" />
-                  </label>
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                      <input type="checkbox" name="resubmit" />
-                      <span>明确重交</span>
-                    </label>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                      <input type="checkbox" name="allowLate" />
-                      <span>我接受迟交</span>
-                    </label>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <MdButton type="submit" variant="filled" disabled={busyId === item.id}>
-                      核对并冻结附件
-                    </MdButton>
-                  </div>
-                </form>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                    {[prepared.deadlineKnown ? prepared.dueText : '截止时间未识别', prepared.resubmit ? '重交' : '首次提交', prepared.lateNow ? '已过截止' : ''].filter(Boolean).join(' · ')}
-                  </div>
-                  {(prepared.files ?? []).map((f, idx) => (
-                    <div key={idx} className="uc-tool-item uc-tabular">
-                      <span>{f.filename}</span>
-                      <span className="uc-muted">{formatFileSize(f.sizeBytes)}</span>
-                    </div>
-                  ))}
-                  {prepared.comment ? (
-                    <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                      附言：{prepared.comment}
-                    </div>
-                  ) : null}
-                  {prepared.state === 'verified' ? (
-                    <MdStatusBanner tone="success">
-                      BB 提交编号：{prepared.result?.newAttemptId} · 已核对 {prepared.result?.attachmentCount} 个附件
-                    </MdStatusBanner>
-                  ) : prepared.result?.message ? (
-                    <MdStatusBanner tone="info">{prepared.result.message}</MdStatusBanner>
-                  ) : prepared.state === 'ready' && prepared.lateNow && !prepared.allowLate ? (
-                    <MdStatusBanner tone="warning">已过截止时间，当前未允许迟交。</MdStatusBanner>
-                  ) : null}
-
-                  {prepared.state === 'uncertain' ? (
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <MdButton variant="tonal" size="sm" disabled={busyId === item.id} onClick={() => void handleCheckStatus(item.id)}>
-                        核对回执
-                      </MdButton>
-                      <FaultReportButton fault={faultOf(item)} tool="desktop_bb_upload" onReportFault={onReportFault} />
-                    </div>
-                  ) : null}
-                </div>
-              )}
+      {items.map((item) => (
+        <div key={item.id} className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <strong style={{ fontSize: 'var(--md-sys-typescale-title-medium-size)' }}>
+            {item.assignment?.title ?? '作业提交'}
+          </strong>
+          {item.assignment?.reviewUrl ? (
+            <div>
+              <SafeLink href={item.assignment.reviewUrl}>在 Blackboard 查看该作业与提交记录</SafeLink>
             </div>
-          );
-        })
-      )}
+          ) : null}
+
+          {item.busy ? <MdStatusBanner tone="info">这份作业正在提交，请勿重复操作。</MdStatusBanner> : null}
+          {result ? <div role="status"><MdStatusBanner tone={RESULT_TONES[result.state] ?? 'info'}>{result.message}</MdStatusBanner></div> : null}
+
+          {!item.busy && showForm ? (
+            <form
+              method="post"
+              action="/api/ustc-campus"
+              encType="multipart/form-data"
+              aria-label="提交 Blackboard 作业"
+              onSubmit={handleSubmit}
+              style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
+              <input type="hidden" name="id" value={item.id} />
+              <label className="uc-field">
+                <span className="uc-field-label">作业附件（必选，最多 10 个，总计 50 MiB）</span>
+                <input type="file" name="files" required multiple className="uc-input" style={{ padding: 6 }} onChange={() => setFailure(null)} />
+              </label>
+              <label className="uc-field">
+                <span className="uc-field-label">附言（可选）</span>
+                <textarea name="comment" maxLength={10000} className="uc-textarea" />
+              </label>
+              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input type="checkbox" name="resubmit" />
+                  <span>明确重交</span>
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input type="checkbox" name="allowLate" />
+                  <span>我接受迟交</span>
+                </label>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <MdButton type="submit" variant="filled" disabled={busy}>提交到 Blackboard</MdButton>
+              </div>
+            </form>
+          ) : null}
+        </div>
+      ))}
     </MdDialog>
   );
 }

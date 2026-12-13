@@ -3,6 +3,7 @@ import { ensureCampusStyles } from '../material.mjs';
 import {
   campusApi,
   getNavOrder,
+  readStoredInterests, writeStoredInterests,
   getResolvedTheme,
   getThemePalette,
   getThemePreference,
@@ -45,6 +46,11 @@ export function CampusApp({ openFaultDiagnosis }) {
   const [palette, setPalette] = useState(getThemePalette);
   const [schoolStatus, setSchoolStatus] = useState(null);
   const [accountVersion, setAccountVersion] = useState(0);
+  const [interests,setInterests] = useState(readStoredInterests);
+  const updateInterests = useCallback(next => {
+    writeStoredInterests(next);
+    setInterests(next);
+  }, []);
   const [schoolDialogOpen, setSchoolDialogOpen] = useState(false);
 
   // Deep-link states
@@ -125,13 +131,24 @@ export function CampusApp({ openFaultDiagnosis }) {
     watchInFlightRef.current = false;
   }, []);
 
+  const resetAccount = useCallback(() => {
+    statusSeqRef.current++;
+    setBbDialogState({ open: false, bbId: null });
+    setLibDialogState({ open: false, planId: null });
+    setFocusTarget(null);
+    dismissSnackbar();
+    setAccountVersion(v => v + 1);
+  }, [dismissSnackbar]);
+
   const startWatchingPending = useCallback(() => {
     if (watchTimerRef.current) return;
     watchTimerRef.current = setInterval(async () => {
       if (watchInFlightRef.current) return;
       watchInFlightRef.current = true;
       try {
+        const seq = ++statusSeqRef.current;
         const status = await campusApi('school-status');
+        if (seq !== statusSeqRef.current) return;
         const prevReason = lastStatusReasonRef.current;
         lastStatusReasonRef.current = status?.reason ?? null;
         setSchoolStatus(status);
@@ -141,7 +158,7 @@ export function CampusApp({ openFaultDiagnosis }) {
         if (status?.state !== 'pending' && !status?.blackboard?.interactive) {
           stopWatchingPending();
           if (status?.state === 'connected') {
-            setAccountVersion((v) => v + 1);
+            resetAccount();
           }
         }
       } catch {
@@ -150,7 +167,7 @@ export function CampusApp({ openFaultDiagnosis }) {
         watchInFlightRef.current = false;
       }
     }, 2000);
-  }, [showSnackbar, stopWatchingPending]);
+  }, [showSnackbar, stopWatchingPending, resetAccount]);
 
   const syncSchoolStatus = useCallback(async () => {
     const seq = ++statusSeqRef.current;
@@ -228,7 +245,7 @@ export function CampusApp({ openFaultDiagnosis }) {
           </div>
         </header>
 
-        <main className="uc-scroll-area">
+        <main key={accountVersion} className="uc-scroll-area">
           {visitedTabs.has('agenda') ? (
             <div className="uc-tab-pane" hidden={activeTab !== 'agenda'}>
               <AgendaView
@@ -249,6 +266,7 @@ export function CampusApp({ openFaultDiagnosis }) {
           {visitedTabs.has('feed') ? (
             <div className="uc-tab-pane" hidden={activeTab !== 'feed'}>
               <FeedView
+                interests={interests} onInterestsChange={updateInterests}
                 active={activeTab === 'feed'}
                 accountVersion={accountVersion}
                 onShowSnackbar={showSnackbar}
@@ -272,6 +290,7 @@ export function CampusApp({ openFaultDiagnosis }) {
           {visitedTabs.has('notifai') ? (
             <div className="uc-tab-pane" hidden={activeTab !== 'notifai'}>
               <NotifAiView
+                localInterests={interests} onInterestsChange={updateInterests}
                 active={activeTab === 'notifai'}
                 accountVersion={accountVersion}
                 onShowSnackbar={showSnackbar}
@@ -288,23 +307,26 @@ export function CampusApp({ openFaultDiagnosis }) {
         onClose={() => setSchoolDialogOpen(false)}
         schoolStatus={schoolStatus}
         onStatusUpdate={(next) => {
+          statusSeqRef.current++;
           lastStatusReasonRef.current = next?.reason ?? null;
           setSchoolStatus(next);
           if (next?.state !== 'pending' && !next?.blackboard?.interactive) stopWatchingPending();
         }}
-        onAccountChanged={() => setAccountVersion((v) => v + 1)}
+        onAccountChanged={resetAccount}
         onWatchPending={startWatchingPending}
         onReportFault={handleReportFault}
       />
 
       {/* Hidden Deep-Link Compatibility Dialogs */}
       <BbUploadDialog
+        key={'bb' + accountVersion + ':' + bbDialogState.bbId}
         open={bbDialogState.open}
         bbId={bbDialogState.bbId}
         onClose={() => setBbDialogState({ open: false, bbId: null })}
         onReportFault={handleReportFault}
       />
       <LibraryBookingDialog
+        key={'library' + accountVersion}
         open={libDialogState.open}
         planId={libDialogState.planId}
         onClose={() => setLibDialogState({ open: false, planId: null })}

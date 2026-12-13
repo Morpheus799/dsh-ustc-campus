@@ -16,6 +16,41 @@ const schedule = { state: 'ok', complete: true, semesterName: '2026年秋季学�
   entries: [{ date: first, title: 'First course' }, { date: next, title: 'Next course' }] };
 const empty = { state: 'empty', complete: true, entries: [] };
 
+test('assignment rows pass draft, not-submitted and unknown states to the agenda', async t => {
+  const { dir } = setup(t);
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: () => schedule,
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const items = [
+    { id: 'bb_1:1', title: 'Draft', courseTitle: 'Course A', dueAt: `${first}T09:00:00+08:00`,
+      date: first, time: '09:00', submitted: false, status: 'draft_present' },
+    { id: 'bb_1:2', title: 'Not submitted', courseTitle: 'Course A', dueAt: `${first}T10:00:00+08:00`,
+      date: first, time: '10:00', submitted: false, status: 'not_submitted' },
+    { id: 'bb_1:3', title: 'Historical attempt', courseTitle: 'Course A', dueAt: `${first}T11:00:00+08:00`,
+      date: first, time: '11:00', submitted: true, status: 'historical_attempt_present' },
+    { id: 'bb_1:4', title: 'Unrecognised state', courseTitle: 'Course A', dueAt: `${first}T12:00:00+08:00`,
+      date: first, time: '12:00', submitted: false, status: 'not_checked' },
+    { id: 'bb_1:5', title: 'Missing state', courseTitle: 'Course A', dueAt: `${first}T13:00:00+08:00`,
+      date: first, time: '13:00', submitted: false }
+  ];
+  const personal = createAccountData({ dir, school, youth: { read: async () => empty },
+    bb: { agenda: async () => ({ state: 'ok', complete: true, term: '2026FA', items }) },
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', async () => empty, options) }) });
+  t.after(() => personal.close());
+
+  const view = await personal.agenda({ ...week(first), refresh: true });
+  const status = new Map([...view.assignments.open, ...view.assignments.completed].map(row => [row.id, row.status]));
+  assert.deepEqual([status.get('bb_1:1'), status.get('bb_1:2'), status.get('bb_1:3')],
+    ['draft_present', 'not_submitted', 'historical_attempt_present']);
+  assert.deepEqual([status.get('bb_1:4'), status.get('bb_1:5')], ['unknown', 'unknown']);
+});
+
+
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'campus-cache-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -564,7 +599,7 @@ test('BB local completions survive missing snapshot rows, but never appear in an
   const school = {
     status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
     credentialStatus: async () => ({ enabled: false }),
-    semesterAgenda: () => ({ ...schedule, semesterName }),
+    semesterAgenda: () => ({ ...schedule, semesterName, selectedCourses:{codes:['001007'],names:['Course A'],complete:true} }),
     sliceAgenda: (snapshot, { from, through }) => ({
       ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
     })
@@ -584,7 +619,9 @@ test('BB local completions survive missing snapshot rows, but never appear in an
   t.after(() => personal.close());
 
   let view = await personal.agenda({ ...week(first), refresh: true });
-  assert.deepEqual(scope, { term: '2026FA' });
+  assert.equal(scope.term,'2026FA');
+  assert.deepEqual(scope.courseCodes,['001007']);
+  assert.deepEqual(scope.courseNames,['Course A']);
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2']);
   assert.equal(personal.mutateAssignment({ action: 'complete', id: 'bb_1:2' }).status, 'completed');
   view = await personal.agenda(week(first));
@@ -601,7 +638,7 @@ test('BB local completions survive missing snapshot rows, but never appear in an
   assert.deepEqual(view.assignments.completed, []);
 });
 
-test('a verified BB submission crosses out the exact item and leaves unknown or draft pages open', async t => {
+test('after a BB submission the normal course sync updates only officially submitted tasks', async t => {
   const { dir } = setup(t);
   const todoFile = join(dir, 'bb-todos.json');
   const school = {
@@ -628,27 +665,10 @@ test('a verified BB submission crosses out the exact item and leaves unknown or 
 
   let view = await personal.agenda({ ...week(first), refresh: true });
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2', 'bb_1:3', 'bb_1:4']);
-  assert.equal(personal.markAssignmentSubmitted('1', '2', '26-12-3 上午10:00').status, 'completed');
+  items = [{ ...items[0], submitted: true, status:'historical_attempt_present' },items[1],items[2]];
+  personal.refreshAssignments();
+  await settle();
   view = await personal.agenda(week(first));
-  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
-  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
-  assert.equal(view.assignments.completed[0].submittedAtMs, Date.parse('2026-12-03T10:00:00+08:00'));
-  assert.equal(existsSync(todoFile), true);
-
-  // A stale forced reload still reports not_submitted: the verified receipt remains authoritative.
-  view = await personal.agenda({ ...week(first), refresh: true });
-  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
-  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
-
-  personal.close();
-  personal = createAccountData(options);
-  view = await personal.agenda(week(first));
-  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
-  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
-  assert.throws(() => personal.mutateAssignment({ action: 'uncomplete', id: 'bb_1:2' }), /不能撤销提交记录/);
-
-  items = [{ ...items[0], submitted: true, status: 'historical_attempt_present' }, items[1], items[2]];
-  view = await personal.agenda({ ...week(first), refresh: true });
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
   assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
 });

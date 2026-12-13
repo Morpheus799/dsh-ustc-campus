@@ -961,3 +961,41 @@ test('materials bounds returned resources, locations and course candidates', asy
   assert.match(many.message, /共匹配到 35 门课程，仅返回前 30 门/);
   manyMaterials.close();
 });
+
+test('deadlines, completed rows and notes never make a recommended activity look conflicting', async () => {
+  const { feed } = await readyFeed();
+  const start = Date.UTC(2026, 11, 4, 6, 0);
+  const end = Date.UTC(2026, 11, 4, 7, 30);
+  const coverage = { start: Date.UTC(2026, 11, 4, 5, 0), end: Date.UTC(2026, 11, 4, 9, 0), complete: true };
+  const reason = (result) => {
+    const item = result.items.find((entry) => entry.title.includes('Coding Agent'));
+    assert.ok(item);
+    return item.reason;
+  };
+
+  const nonBlocking = feed.query({
+    source: 'lug',
+    sort: 'recommended',
+    agenda: [
+      { id: 'due', kind: 'assignment', title: '作业截止', start, end: start },
+      { id: 'point', kind: 'task', title: '截止点', start, end: start },
+      { id: 'all-day', kind: 'task', title: '全天待办', start: Date.UTC(2026, 11, 4, 0, 0),
+        end: Date.UTC(2026, 11, 4, 0, 0), allDay: true },
+      { id: 'done', kind: 'task', title: '已完成', start, end, done: true },
+      { id: 'memo', kind: 'note', title: '备注', start, end }
+    ],
+    agendaCoverage: coverage
+  });
+  assert.match(reason(nonBlocking), /不冲突/);
+  assert.doesNotMatch(reason(nonBlocking), /与本机日程冲突/);
+
+  const blocking = feed.query({
+    source: 'lug',
+    sort: 'recommended',
+    agenda: [{ id: 'course', kind: 'course', title: '课程', start, end }],
+    agendaCoverage: coverage
+  });
+  assert.match(reason(blocking), /与本机日程冲突/);
+
+  feed.close();
+});

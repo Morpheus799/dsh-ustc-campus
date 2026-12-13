@@ -11,7 +11,8 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { approvalFailure, approvalText } from './approval.mjs';
-import { makeFault } from './faults.mjs';
+import { makeFault, timedOut } from './faults.mjs';
+const readFailure = error => timedOut(error) ? {kind:'failure',reason:'timeout'} : {kind:'failure'};
 import { cleanText, isNotConnected } from './library-spaces.mjs';
 import { HS_LIBRARY_RESULT_LINK } from './result-links.mjs';
 
@@ -230,8 +231,8 @@ async function hsGet(context, path, query = {}, opts = {}) {
       failOnStatusCode: false,
       headers: { accept: 'application/json' }
     });
-  } catch {
-    return { kind: 'failure' };
+  } catch (error) {
+    return readFailure(error);
   }
 
   const status = responseStatus(response);
@@ -358,8 +359,8 @@ async function ensureHsSession(context, opts) {
         maxRedirects: 0,
         failOnStatusCode: false
       });
-    } catch {
-      return { kind: 'failure' };
+    } catch (error) {
+      return readFailure(error);
     }
 
     const status = responseStatus(response);
@@ -400,7 +401,7 @@ async function ensureHsSession(context, opts) {
 
   const after = await hsGet(context, '/desktopAppointment/getUserAccount', {}, opts);
   if (after.kind !== 'ok') {
-    return after.kind === 'not_connected' ? { kind: 'not_connected' } : { kind: 'failure' };
+    return after.kind === 'not_connected' ? { kind: 'not_connected' } : { kind: 'failure', reason:after.reason };
   }
   const userAccount = typeof after.content?.userAccount === 'string' ? after.content.userAccount.trim() : '';
   if (!ACCOUNT_PATTERN.test(userAccount)) return { kind: 'failure' };
@@ -570,7 +571,7 @@ export function createHsLibrary({
         return fn(context);
       });
     } catch (error) {
-      return { kind: isNotConnected(error) ? 'not_connected' : 'failure' };
+      return isNotConnected(error) ? { kind: 'not_connected' } : readFailure(error);
     }
   }
 
@@ -866,9 +867,7 @@ export function createHsLibrary({
       for (let pageNum = 1; pageNum <= 5; pageNum++) {
         const hist = await hsGet(context, '/desktopAppointment/getAppointmentHistory', { pageSize, pageNum }, opts);
         if (hist.kind !== 'ok' || !Array.isArray(hist.content?.userRecordsList)) {
-          if (pageNum === 1) return { kind: hist.kind === 'not_connected' ? hist.kind : 'failure' };
-          complete = false;
-          break;
+          return {kind:hist.kind === 'not_connected' ? hist.kind : 'failure', reason:hist.reason, entries:[...entries.values()]};
         }
         const rows = hist.content.userRecordsList;
         for (const raw of rows) {
@@ -891,7 +890,7 @@ export function createHsLibrary({
       }
       return { kind: 'ok', complete, entries: [...entries.values()] };
     });
-    if (res.kind !== 'ok') return { state: res.kind, complete: false, entries: [] };
+    if (res.kind !== 'ok') return { state: res.kind, complete: false, entries: res.entries ?? [], ...(res.reason && {reason:res.reason}) };
     return { state: res.entries.length ? 'ok' : 'empty', complete: res.complete, entries: res.entries };
   }
 

@@ -764,8 +764,18 @@ export function createCampusTransit(options = {}) {
     };
   }
 
-  async function load(url, dayType, key, parser = 'campus') {
+  async function load(url, dayType, key, parser, force) {
     const cached = cache.get(key)?.value;
+    if (cached && force) {
+      try {
+        const entry = await cache.refresh(key, () => fetchSchedule(url, dayType, parser), { force: true });
+        failures.delete(key);
+        return { entry, cached: false, stale: false, error: null };
+      } catch (error) {
+        failures.set(key, error);
+        return { entry: cached, cached: true, stale: true, error };
+      }
+    }
     if (cached) {
       if (cache.due(key, FRESH_MS)) {
         cache.refresh(key, () => fetchSchedule(url, dayType, parser)).then(() => failures.delete(key), error => failures.set(key, error));
@@ -950,14 +960,14 @@ export function createCampusTransit(options = {}) {
     return { kind: 'campus', legs: [[fromCampus, toCampus]], transferNotice: null };
   }
 
-  async function evaluateStrategy(strategy, dayType, parsedDate, fromCampus, toCampus, explicit) {
+  async function evaluateStrategy(strategy, dayType, parsedDate, fromCampus, toCampus, explicit, force) {
     const basis = explicit ? 'explicit' : 'class';
     if (strategy.kind === 'gaoxin') {
       const url = TRANSIT_SOURCE.gaoxinUrl;
       const key = `gaoxin`;
       let loaded;
       try {
-        loaded = await load(url, dayType, key, 'gaoxin');
+        loaded = await load(url, dayType, key, 'gaoxin', force);
       } catch (error) {
         return result({
           state: 'unavailable',
@@ -1003,7 +1013,7 @@ export function createCampusTransit(options = {}) {
       const key = `taihu`;
       let loaded;
       try {
-        loaded = await load(url, dayType, key, 'taihu');
+        loaded = await load(url, dayType, key, 'taihu', force);
       } catch (error) {
         return result({
           state: 'unavailable',
@@ -1055,7 +1065,7 @@ export function createCampusTransit(options = {}) {
         const url = sourceUrl(dayType, legFrom);
         const key = `${dayType}|${legFrom}`;
         try {
-          const loaded = await load(url, dayType, key, 'campus');
+          const loaded = await load(url, dayType, key, 'campus', force);
           return buildSchedule({ ...loaded, parsedDate, fromCampus: legFrom, toCampus: legTo, explicit });
         } catch (error) {
           return result({
@@ -1098,7 +1108,7 @@ export function createCampusTransit(options = {}) {
     const key = `${dayType}|${legFrom}`;
     let loaded;
     try {
-      loaded = await load(url, dayType, key, 'campus');
+      loaded = await load(url, dayType, key, 'campus', force);
     } catch (error) {
       return result({
         state: 'unavailable',
@@ -1234,14 +1244,14 @@ export function createCampusTransit(options = {}) {
     }
 
     if (selected) {
-      return evaluateStrategy(strategy, selected, parsedDate, fromCampus, toCampus, Boolean(requested));
+      return evaluateStrategy(strategy, selected, parsedDate, fromCampus, toCampus, Boolean(requested), query.force === true);
     }
 
     const dayTypes = ['workday', 'holiday'];
     const evaluated = await Promise.all(
       dayTypes.map(async (dayType) => ({
         dayType,
-        out: await evaluateStrategy(strategy, dayType, parsedDate, fromCampus, toCampus, false)
+        out: await evaluateStrategy(strategy, dayType, parsedDate, fromCampus, toCampus, false, query.force === true)
       }))
     );
 

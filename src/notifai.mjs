@@ -550,7 +550,7 @@ export function createNotifAi({
     }
     if (task) result = await task;
     const sync = status();
-    const fault = sync.state === 'degraded' && sync.total === 0
+    const fault = sync.state === 'degraded' && sync.cachedCount === 0
       ? makeFault('degraded', 'notifai_cold_sync_failed')
       : null;
     return { sync, ...result, ...(fault ? { fault } : {}), ...((query || sync.state === 'degraded') && { list: list({ ...query, recordSearch: false }) }) };

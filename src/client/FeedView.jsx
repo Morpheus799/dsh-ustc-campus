@@ -3,7 +3,6 @@ import {
   campusApi,
   faultOf,
   FEED_CATEGORY_LABELS,
-  readStoredInterests,
   shClock,
   shIsoDate,
   SNACKBAR_DURATION_MS,
@@ -110,14 +109,14 @@ function buildPageNumbers(current, total) {
   return result;
 }
 
-export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault }) {
+const NO_INTERESTS = [];
+export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault, interests=NO_INTERESTS, onInterestsChange }) {
   const [intent, setIntent] = useState('all');
   const [sort, setSort] = useState('recommended');
   const [category, setCategory] = useState('');
   const [source, setSource] = useState('');
   const [keywordInput, setKeywordInput] = useState('');
   const [keyword, setKeyword] = useState('');
-  const [interests, setInterests] = useState(() => readStoredInterests());
   const [page, setPage] = useState(1);
 
   const [feedData, setFeedData] = useState(null);
@@ -190,12 +189,14 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
   }, [buildQueryArgs]);
+  const latestFeed = useRef(loadFeed);
+  useEffect(() => { latestFeed.current = loadFeed; }, [loadFeed]);
 
   const syncFeed = useCallback(async (force = false) => {
     syncCtrlRef.current?.abort();
     const controller = new AbortController();
     syncCtrlRef.current = controller;
-    const startArgs = latestArgsRef.current ?? buildQueryArgs();
+    const startArgs = latestArgsRef.current;
     const startKey = JSON.stringify(startArgs);
     setRefreshing(true);
     if (force) {
@@ -205,7 +206,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
     try {
       const data = await campusApi('refresh', { force, ...startArgs }, controller.signal);
       if (controller.signal.aborted) return;
-      const currentKey = JSON.stringify(latestArgsRef.current ?? buildQueryArgs());
+      const currentKey = JSON.stringify(latestArgsRef.current);
       if (currentKey === startKey) {
         seqRef.current += 1;
         setFeedData(data);
@@ -214,7 +215,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
           setPage(data.page);
         }
       } else {
-        void loadFeed();
+        await latestFeed.current();
       }
     } catch (err) {
       if (!controller.signal.aborted && force) {
@@ -224,7 +225,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
     } finally {
       if (!controller.signal.aborted) setRefreshing(false);
     }
-  }, [buildQueryArgs, loadFeed]);
+  }, []);
 
   // Reset the view and drop the previous account's cached youth state.
   useEffect(() => {
@@ -401,8 +402,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
   };
 
   const handleInterestsChanged = (nextList) => {
-    setInterests(nextList);
-    writeStoredInterests(nextList);
+    onInterestsChange?.(nextList);
     setPage(1);
   };
 
@@ -590,7 +590,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
                 <div key={s.id} className="uc-tabular" style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.label}</span>
                   <span className="uc-muted" style={{ flex: 'none' }}>
-                    {s.error ? `异常` : s.fetchedAt != null ? `${shIsoDate(s.fetchedAt).slice(5)} ${shClock(s.fetchedAt)}` : '待更新'}
+                    {s.error ? '异常 · ' : ''}{s.fetchedAt != null ? `${shIsoDate(s.fetchedAt).slice(5)} ${shClock(s.fetchedAt)}` : '待更新'}
                   </span>
                 </div>
               ))}
@@ -703,6 +703,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
                     </span>
                     {item.time ? <span>{item.time}</span> : null}
                   </>}
+                  {item.publishDate && <span>发布于 {item.publishDate}</span>}
                   {item.location ? <span>地点：{item.location}</span> : null}
                   {item.organizer ? <span>主办：{item.organizer}</span> : null}
                 </div>

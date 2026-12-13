@@ -10,6 +10,28 @@
  * is fixed to the official entry, and only the three documented read
  * endpoints are requested.  No reservation write exists in this slice.
  *
+ * Session establishment was re-checked against the live platform on
+ * 2026-12-13 (public endpoints only, no account): `auth/userInfo` and
+ * `roomMenu` answer HTTP 200 with `{"code":300}` while anonymous, and the
+ * entry bundle (`loginMode: 2`, CAS) drives `auth/userInfo` → `auth/address`
+ * → `http://ic.lib.ustc.edu.cn/authcenter/toLoginPage` → 302 →
+ * `https://passport.ustc.edu.cn/login?service=http://…/authcenter/doAuth/…`
+ * → `http://ic.lib.ustc.edu.cn/ic-web//auth/token?uuid=…`.  Every hop after
+ * the entry is emitted by the platform as `http://`, so the navigation guard
+ * has to upgrade them, and the chain only finishes when the platform's own
+ * API reports code 0.  That API is therefore the session authority: a context
+ * that already holds the session needs no page at all, and a page that merely
+ * sits on an identity host proves nothing (the CAS login form is rendered
+ * inside an iframe, so a DOM probe cannot see it).
+ *
+ * The entry document itself is the wrong place to start that chain: it is a
+ * ~5 MB SPA whose boot only issues `auth/address` after its own bundles have
+ * loaded, so a session attempt can spend its whole budget waiting for scripts
+ * that the login redirect does not need.  `auth/address` is a light JSON read
+ * that hands back the official SSO URL, so the redirect is entered directly
+ * and the heavy home page is never required to finish loading.  The entry page
+ * remains the fallback when `auth/address` cannot be read.
+ *
  * The upstream contract (CPZIOO4/ustc-school-mcp at 6c4268da, spaces/client.py
  * and campus/session.py) supplies one campus and one reservation system:
  * west-campus IC.  Middle-campus and high-tech-zone spaces use different
@@ -29,12 +51,16 @@
  * platform's own account value, so it accepts a code-0 `userInfo` object.
  */
 
+import { timedOut, makeFault } from './faults.mjs';
+const readFailure = error => timedOut(error) ? {kind:'failure',reason:'timeout'} : {kind:'failure'};
+
 const ORIGIN = 'https://ic.lib.ustc.edu.cn';
 const HOST = 'ic.lib.ustc.edu.cn';
 const ENTRY_URL = `${ORIGIN}/`;
 const USER_INFO_PATH = '/ic-web/auth/userInfo';
 const CATEGORIES_PATH = '/ic-web/roomMenu';
 const AVAILABILITY_PATH = '/ic-web/reserve';
+const SSO_ADDRESS_PATH = '/ic-web/auth/address';
 const CAMPUS = '西区图书馆';
 const TIME_ZONE = 'Asia/Shanghai';
 
@@ -44,11 +70,15 @@ const MAX_LIMIT = 50;
 const MAX_PAGE = 100;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 20_000;
-const SESSION_TIMEOUT_MS = 8_000;
+// A cold session crosses four redirects on two hosts, and a single platform
+// read was measured at 4.8 s on an anonymous machine, so the budget has to
+// cover several of them.
+const SESSION_TIMEOUT_MS = 30_000;
+const SESSION_NAVIGATION_TIMEOUT_MS = 15_000;
+const SESSION_READ_TIMEOUT_MS = 10_000;
 const MAX_PAGE_ROWS = 500;
 const MAX_OCCUPIED_INTERVALS = 200;
 const SESSION_POLL_MS = 250;
-const LOGIN_SETTLE_POLLS = 3;
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
@@ -64,7 +94,7 @@ const RULE_KEYS = [
 const MESSAGES = Object.freeze({
   categoriesEmpty: '当前平台没有返回可展示的学习空间分类。',
   availabilityEmpty: '当前日期和分类下没有可展示的空间。',
-  notConnected: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。',
+  notConnected: '西区图书馆平台未连接，请核对学校账号及图书馆登录状态。',
   failure: '暂时无法读取西区图书馆，请稍后重试。',
   invalidArguments: '请提供有效的 YYYY-MM-DD 日期、分类 kindId、页码和每页数量。',
   unknownKind: '未找到该空间分类，请先查询西区图书馆空间分类。',
@@ -300,8 +330,8 @@ async function getEnvelope(context, url, timeout = REQUEST_TIMEOUT_MS) {
       failOnStatusCode: false,
       headers: { accept: 'application/json' }
     });
-  } catch {
-    return { kind: 'failure' };
+  } catch (error) {
+    return readFailure(error);
   }
   try {
     const status = statusOf(response);
@@ -311,8 +341,8 @@ async function getEnvelope(context, url, timeout = REQUEST_TIMEOUT_MS) {
     let text;
     try {
       text = await response.text();
-    } catch {
-      return { kind: 'failure' };
+    } catch (error) {
+      return readFailure(error);
     }
     if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) {
       return { kind: 'failure' };
@@ -340,18 +370,41 @@ function navigationMethod(request) {
   }
 }
 
+// Playwright exposes `Route.request` as a method.  Reading the property alone
+// yields the function itself, which has neither `url()` nor
+// `isNavigationRequest()`; every request would then be answered with
+// `continue()` and the guard would enforce nothing.
+function routeRequest(route) {
+  const raw = route?.request;
+  return typeof raw === 'function' ? route.request() : raw;
+}
+
+// Only the top-level document is this module's own navigation.  An iframe
+// document load is also reported as a navigation request, and the CAS login
+// form lives in one; blocking sub-frames would break the platform's login
+// page without protecting anything this reader does.
+function isMainFrameNavigation(request) {
+  if (typeof request?.isNavigationRequest !== 'function') return true;
+  let navigation;
+  try {
+    navigation = request.isNavigationRequest();
+  } catch {
+    return true;
+  }
+  if (!navigation) return false;
+  if (typeof request.frame !== 'function') return true;
+  try {
+    return !request.frame()?.parentFrame();
+  } catch {
+    return true;
+  }
+}
+
 async function installNavigationGuard(page) {
   if (!page || typeof page.route !== 'function') return;
   await page.route('**/*', (route) => {
-    const request = route.request;
-    let navigation = false;
-    try {
-      navigation = typeof request?.isNavigationRequest === 'function'
-        && request.isNavigationRequest();
-    } catch {
-      navigation = false;
-    }
-    if (!navigation) return route.continue();
+    const request = routeRequest(route);
+    if (!isMainFrameNavigation(request)) return route.continue();
     let target;
     try {
       target = new URL(request.url());
@@ -370,32 +423,94 @@ async function installNavigationGuard(page) {
   });
 }
 
-function checkPageSite(page) {
-  const finalUrl = currentUrl(page);
-  if (!finalUrl
-    || finalUrl.protocol !== 'https:'
-    || finalUrl.port
-    || finalUrl.username
-    || finalUrl.password) {
-    return { kind: 'failure' };
-  }
-  if (IDENTITY_HOSTS.has(finalUrl.hostname)) return { kind: 'not_connected' };
-  if (finalUrl.hostname !== HOST) return { kind: 'failure' };
-  return { kind: 'ok' };
+// 'official_insecure' is the platform's own auth chain on the official host:
+// `auth/address` and the CAS `service` parameter are emitted as `http://`.
+// The guard upgrades them; a hop that still arrives over http must not end
+// the attempt, because the host is the one this reader is allowed to use.
+function sessionSite(url) {
+  if (!url) return 'unknown';
+  if (url.username || url.password) return 'other';
+  if (IDENTITY_HOSTS.has(url.hostname)) return 'identity';
+  if (url.hostname !== HOST || url.port) return 'other';
+  return url.protocol === 'https:' ? 'official' : 'official_insecure';
 }
 
-async function navigateToEntry(page, timeout) {
+function showsLoginForm(page) {
+  if (!page) return Promise.resolve(false);
+  let frames = null;
+  if (typeof page.frames === 'function') {
+    try {
+      frames = page.frames();
+    } catch {
+      frames = null;
+    }
+  }
+  const targets = Array.isArray(frames) && frames.length > 0 ? frames.slice(0, 8) : [page];
+  return (async () => {
+    for (const target of targets) {
+      if (typeof target?.locator !== 'function') continue;
+      try {
+        if (await target.locator('input[type="password"]').count() > 0) return true;
+      } catch {
+        /* frame detached or navigating */
+      }
+    }
+    return false;
+  })();
+}
+
+// The official SSO URL the platform hands out is `http://` on its own host.
+// It is validated and entered over https, so the first hop and every read
+// that verifies it stay on the official HTTPS origin; the guard still upgrades
+// the later http hops the platform emits (CAS `service`, token redirect).
+function officialNavigationTarget(value) {
+  if (typeof value !== 'string' || value.length > 2_000) return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.hostname !== HOST || url.port || url.username || url.password) return null;
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (url.protocol === 'http:') url.protocol = 'https:';
+  return url.href;
+}
+
+function ssoAddressUrl() {
+  const url = new URL(SSO_ADDRESS_PATH, ORIGIN);
+  url.searchParams.set('finalAddress', encodeURI(ENTRY_URL));
+  url.searchParams.set('errPageUrl', encodeURI(`${ORIGIN}/#/error`));
+  url.searchParams.set('manager', 'false');
+  url.searchParams.set('consoleType', '16');
+  return officialUrl(url.pathname + url.search);
+}
+
+// `auth/address` is the platform's own answer to "where does this account sign
+// in"; it is a JSON read, not a login step.
+async function readSsoEntry(context, timeout) {
+  const result = await getEnvelope(context, ssoAddressUrl(), timeout);
+  if (result.kind !== 'ok') return null;
+  return officialNavigationTarget(result.envelope.data);
+}
+
+async function navigateToEntry(page, url, timeout) {
   if (!page || typeof page.goto !== 'function') return { kind: 'failure' };
   let response;
   try {
-    response = await page.goto(ENTRY_URL, {
+    response = await page.goto(url, {
       waitUntil: 'commit',
       timeout
     });
-  } catch {
-    const failedUrl = currentUrl(page);
-    if (failedUrl && IDENTITY_HOSTS.has(failedUrl.hostname)) return { kind: 'not_connected' };
-    return { kind: 'failure' };
+  } catch (error) {
+    const failedSite = sessionSite(currentUrl(page));
+    if (failedSite === 'other') return { kind: 'failure' };
+    if (timedOut(error)) {
+      // The redirect chain is still running inside the page.  Closing it here
+      // would abort the login, so the session API is polled instead.
+      return { kind: 'ok' };
+    }
+    return failedSite === 'identity' ? { kind: 'not_connected' } : { kind: 'failure' };
   }
   const status = response ? statusOf(response) : 200;
   if (status === 401 || status === 403) return { kind: 'not_connected' };
@@ -403,49 +518,54 @@ async function navigateToEntry(page, timeout) {
     return typeof page.waitForTimeout === 'function' ? { kind: 'ok' } : { kind: 'not_connected' };
   }
   if (status !== 200) return { kind: 'failure' };
-  const site = checkPageSite(page);
-  if (site.kind === 'not_connected' && typeof page.waitForTimeout === 'function') {
-    return { kind: 'ok' };
-  }
-  return site;
+  const site = sessionSite(currentUrl(page));
+  if (site === 'other') return { kind: 'failure' };
+  if (site === 'identity' && typeof page.waitForTimeout !== 'function') return { kind: 'not_connected' };
+  return { kind: 'ok' };
 }
+// The verified account is returned to the booking caller, which binds a plan
+// to it; the public results of this reader never carry it.
 async function readUserInfo(context, timeout) {
   const info = await getEnvelope(context, officialUrl(USER_INFO_PATH), timeout);
   if (info.kind !== 'ok') return info;
   const data = info.envelope.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { kind: 'failure' };
-  return { kind: 'ok' };
+  return { kind: 'ok', data };
 }
 
+// The platform API is the only session authority.  A page that stays on an
+// identity host is not proof of a login wall: a valid CAS ticket is answered
+// with a redirect that can take seconds, and the login form itself is inside
+// an iframe.  Only a visible password field ends the attempt early; otherwise
+// the API is re-read until the deadline, a transient read failure never ends
+// it, and running out of budget is reported as a timeout rather than as a
+// signed-out account.
 async function verifySession(context, page, deadline) {
-  let lastUrl;
-  let settled = 0;
-  let info = { kind: 'not_connected' };
+  const canWait = Boolean(page) && typeof page.waitForTimeout === 'function';
   while (Date.now() < deadline) {
-    const url = page && currentUrl(page);
-    if (url && IDENTITY_HOSTS.has(url.hostname)) {
-      if (typeof page.waitForTimeout !== 'function') return info;
-      if (typeof page.locator === 'function') {
-        try {
-          if (await page.locator('input[type="password"]').count() > 0) return info;
-        } catch { /* redirect may replace the document */ }
+    if (page) {
+      const site = sessionSite(currentUrl(page));
+      if (site === 'other') return { kind: 'failure' };
+      if (site === 'identity') {
+        if (!canWait) return { kind: 'not_connected' };
+        if (await showsLoginForm(page)) return { kind: 'not_connected' };
       }
-      settled = url.href === lastUrl ? settled + 1 : 1;
-      lastUrl = url.href;
-      if (settled >= LOGIN_SETTLE_POLLS) return info;
-    } else {
-      if (page && checkPageSite(page).kind !== 'ok') return { kind: 'failure' };
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      info = await readUserInfo(context, Math.min(2_000, remaining));
-      if (info.kind !== 'not_connected' || typeof page?.waitForTimeout !== 'function') return info;
     }
+    // A page whose URL cannot be read (mid-redirect) is left to the API.
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    try { await page.waitForTimeout(Math.min(SESSION_POLL_MS, remaining)); }
+    const read = await readUserInfo(context, Math.min(SESSION_READ_TIMEOUT_MS, remaining));
+    if (read.kind === 'ok') return read;
+    // Without a page to wait on, this answer is final.
+    if (!canWait) return read;
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    try { await page.waitForTimeout(Math.min(SESSION_POLL_MS, left)); }
     catch { break; }
   }
-  return info;
+  // The budget ran out while the login chain was still in flight: an
+  // unestablished session is not proof that the account is signed out.
+  return { kind: 'failure', reason: 'timeout' };
 }
 
 const inFlightSessions = new WeakMap();
@@ -458,19 +578,30 @@ async function openSession(context) {
   if (active) return active;
 
   const run = (async () => {
+    // One budget for the whole attempt, so a slow platform cannot add up to
+    // several independent timeouts.
     const deadline = Date.now() + SESSION_TIMEOUT_MS;
-    if (typeof context.newPage !== 'function') return verifySession(context, null, deadline);
+    // An established session needs no page: the platform's own API answers
+    // code 0 from the context's cookies, so the SPA boot and the four-hop SSO
+    // chain are only paid for when the session really has to be established.
+    const probe = await readUserInfo(context, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now()));
+    if (probe.kind === 'ok') return probe;
+    if (typeof context.newPage !== 'function') return probe;
     let page;
     try {
       page = await context.newPage();
-    } catch {
-      return { kind: 'failure' };
+    } catch (error) {
+      return readFailure(error);
     }
     try {
       await installNavigationGuard(page);
+      // Enter the platform's own SSO URL instead of the home page: the home
+      // page only issues that redirect after its bundles have loaded.
+      const entry = (await readSsoEntry(context, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now())))
+        ?? ENTRY_URL;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { kind: 'failure' };
-      const navigation = await navigateToEntry(page, Math.min(3_000, remaining));
+      if (remaining <= 0) return {kind:'failure',reason:'timeout'};
+      const navigation = await navigateToEntry(page, entry, Math.min(SESSION_NAVIGATION_TIMEOUT_MS, remaining));
       if (navigation.kind !== 'ok') return navigation;
       return await verifySession(context, page, deadline);
     } finally {
@@ -588,6 +719,11 @@ function mapSpace(value) {
   };
 }
 
+function queryFailure(result, reason) {
+  if (reason === 'timeout') return { ...result, reason, message:'西区图书馆查询超时，请稍后重试。', fault:makeFault('timeout','library_timeout') };
+  return result;
+}
+
 function categoriesFailure(kind) {
   return kind === 'not_connected'
     ? resultForCategories('not_connected', [], false, null, MESSAGES.notConnected)
@@ -626,9 +762,9 @@ function invalidAvailability(query, reason, message) {
 
 async function categoriesInContext(context) {
   const session = await openSession(context);
-  if (session.kind !== 'ok') return categoriesFailure(session.kind);
+  if (session.kind !== 'ok') return queryFailure(categoriesFailure(session.kind),session.reason);
   const menu = await getEnvelope(context, officialUrl(CATEGORIES_PATH));
-  if (menu.kind !== 'ok') return categoriesFailure(menu.kind);
+  if (menu.kind !== 'ok') return queryFailure(categoriesFailure(menu.kind),menu.reason);
   const data = menu.envelope.data;
   if (!Array.isArray(data)) return categoriesFailure('failure');
   if (data.length === 0) {
@@ -733,16 +869,16 @@ function mapAvailability(envelope, query) {
 
 async function availabilityInContext(context, query) {
   const session = await openSession(context);
-  if (session.kind !== 'ok') return availabilityFailure(session.kind, query);
+  if (session.kind !== 'ok') return queryFailure(availabilityFailure(session.kind, query),session.reason);
   const menu = await getEnvelope(context, officialUrl(CATEGORIES_PATH));
-  if (menu.kind !== 'ok') return availabilityFailure(menu.kind, query);
+  if (menu.kind !== 'ok') return queryFailure(availabilityFailure(menu.kind, query),menu.reason);
   const categories = menu.envelope.data;
   if (!Array.isArray(categories) || categories.length === 0) return availabilityFailure('failure', query);
   if (!knowKindIds(categories).has(query.kindId)) {
     return invalidAvailability(query, 'unknown_kind', MESSAGES.unknownKind);
   }
   const reserve = await getEnvelope(context, availabilityUrl(query));
-  if (reserve.kind !== 'ok') return availabilityFailure(reserve.kind, query);
+  if (reserve.kind !== 'ok') return queryFailure(availabilityFailure(reserve.kind, query),reserve.reason);
   return mapAvailability(reserve.envelope, query);
 }
 

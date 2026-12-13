@@ -57,7 +57,8 @@ export function NotifAiDetailDialog({
     if (!open || !noticeId) return undefined;
     setUpstreamError('');
     setDetailFault(null);
-    if (notice?.upstreamMissing || (reloadNonce === 0 && (notice?.contentLoaded || loadedIdRef.current === noticeId))) {
+    if ((notice?.upstreamMissing && !notice.contentLoaded) ||
+        (reloadNonce === 0 && (typeof notice?.cleanContent === 'string' || loadedIdRef.current === noticeId))) {
       setLoading(false);
       return undefined;
     }
@@ -86,7 +87,7 @@ export function NotifAiDetailDialog({
     return () => controller.abort();
   }, [open, noticeId, notice?.contentLoaded, notice?.upstreamMissing, reloadNonce]);
 
-  const item = detail ?? notice;
+  const item = detail?.id === noticeId ? detail : notice;
   const officialHref = safeExternalUrl(item?.originUrl);
 
   return (
@@ -192,7 +193,7 @@ export function NotifAiDetailDialog({
             </div>
           ) : null}
 
-          {item.contentLoaded ? (
+          {item.contentLoaded && typeof item.cleanContent === 'string' ? (
             item.cleanContent ? (
               <SafeMarkdown content={item.cleanContent} />
             ) : (

@@ -914,6 +914,7 @@ test('one printed schedule captures separate weeks and preserves unmapped-date w
   t.after(() => school.close());
   const snapshot = await school.semesterAgenda();
   assert.equal(snapshot.semesterName, '2026 秋');
+  assert.deepEqual(snapshot.selectedCourses,{codes:['CS1001','CS1002'],names:['秘密课程甲','秘密课程乙'],complete:true});
   const slice = date => school.sliceAgenda(snapshot, { from: date, through: date });
   assert.deepEqual(slice('2026-09-11').entries.map(row => row.title), ['秘密课程甲']);
   assert.deepEqual(slice('2026-09-16').entries.map(row => row.title), ['秘密课程乙']);
@@ -1362,6 +1363,7 @@ function fakeCasPage({
       if (selector === '#login-unified-wrapper') {
         return locatorList(unifiedHref ? [anchor] : []);
       }
+      if (selector.includes('topframe.login.label')) return locatorList([]);
       if (selector === 'body') return bodyLocator;
       throw new Error(`unexpected page selector ${selector}`);
     }
@@ -2022,6 +2024,31 @@ test('Blackboard starts at its portal and completes the off-campus gateway and a
   assert.equal(page.closed, true);
 });
 
+test('guest portal in a Blackboard frame must pass CAS before the course read resumes', async t => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const context = fakeContext({ request: mockRequest() });
+  const page = fakeCasPage();
+  page.route = async () => {};
+  let connected = false;
+  page.frames = () => [page, {
+    url: () => 'https://www.bb.ustc.edu.cn/webapps/portal/execute/tabs/tabAction',
+    locator: selector => locatorList(!connected && selector.includes('topframe.login.label') ? [{}] : [])
+  }];
+  page.goto = async target => {
+    if (new URL(target).searchParams.get('service') === bbTestService) connected = true;
+    page.advance(BB_TEST_PORTAL);
+  };
+  context.newPage = async () => page;
+  const school = createSchool({ dir, launcher: makeLauncher({ context: () => context }) });
+  t.after(() => school.close());
+  await school.summary();
+  assert.equal(await school.withSchoolContext(() => {
+    if (!connected) throw bbExpired();
+    return 'personal courses';
+  }, bbAccess), 'personal courses');
+});
+ 
 test('each new Blackboard access can recover immediately after a failed login or a short session expiry', { timeout: 2500 }, async t => {
   const dir = tempDir(t);
   writeConnectedStatus(dir);

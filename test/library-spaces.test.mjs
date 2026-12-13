@@ -30,12 +30,24 @@ function json(body, { status = 200 } = {}) {
   };
 }
 
-function page({ finalUrl = ENTRY, gotoStatus = 200, gotoError = null, waitForTimeout = null } = {}) {
+const ANONYMOUS = { code: 300, data: null };
+
+// `passwordFrames` models the real CAS page: the login form is rendered inside
+// an iframe, so only a frame-aware probe can see the password field.
+function page({
+  finalUrl = ENTRY,
+  gotoStatus = 200,
+  gotoError = null,
+  waitForTimeout = null,
+  passwordFrames = null,
+  passwordInMainFrame = false
+} = {}) {
   const state = {
     url: finalUrl,
     gotos: [],
     closed: false
   };
+  const locator = (present) => ({ count: async () => (present ? 1 : 0) });
   const value = {
     async goto(url, options) {
       state.gotos.push({ url, options });
@@ -49,6 +61,13 @@ function page({ finalUrl = ENTRY, gotoStatus = 200, gotoError = null, waitForTim
     state
   };
   if (waitForTimeout) value.waitForTimeout = waitForTimeout;
+  if (passwordFrames || passwordInMainFrame) {
+    value.locator = () => locator(passwordInMainFrame);
+    value.frames = () => [
+      { locator: () => locator(passwordInMainFrame) },
+      ...(passwordFrames || []).map((present) => ({ locator: () => locator(present) }))
+    ];
+  }
   return value;
 }
 
@@ -71,15 +90,22 @@ function contextWith(handler, { page: fakePage = null } = {}) {
   return { context, calls };
 }
 
+// The live platform answers `auth/address` with an http URL on its own host;
+// the reader enters it over https.
+const SSO_ENTRY = 'http://ic.lib.ustc.edu.cn/authcenter/toLoginPage?redirectUrl=x';
+const SSO_ENTRY_HTTPS = 'https://ic.lib.ustc.edu.cn/authcenter/toLoginPage?redirectUrl=x';
+
 function siteHandler({
   info = { code: 0, data: { logonName: PRIVATE, pid: PRIVATE } },
   menu = { code: 0, data: MENU_ROWS },
-  reserve = { code: 0, data: [], count: 0 }
+  reserve = { code: 0, data: [], count: 0 },
+  address = { code: 0, data: SSO_ENTRY }
 } = {}) {
   return (url) => {
     const parsed = new URL(url);
     assert.equal(parsed.origin, ORIGIN);
     if (parsed.pathname === '/ic-web/auth/userInfo') return json(info);
+    if (parsed.pathname === '/ic-web/auth/address') return json(address);
     if (parsed.pathname === '/ic-web/roomMenu') return json(menu);
     if (parsed.pathname === '/ic-web/reserve') return json(reserve);
     assert.fail(`unexpected request ${url}`);
@@ -104,7 +130,7 @@ function only(rows) {
   }));
 }
 
-test('categories navigate to the official entry, verify the session and whitelist fields', async () => {
+test('an established session is verified through the official API without opening a page', async () => {
   const fakePage = page();
   const { context, calls } = contextWith(siteHandler(), { page: fakePage });
   const output = await reader(context).categories();
@@ -115,9 +141,9 @@ test('categories navigate to the official entry, verify the session and whitelis
   assert.equal(output.untrustedContent, true);
   assert.deepEqual(output.items, only(MENU_ROWS));
 
-  assert.deepEqual(fakePage.state.gotos.map((entry) => entry.url), [ENTRY]);
-  assert.equal(fakePage.state.gotos[0].options.waitUntil, 'commit');
-  assert.equal(fakePage.state.closed, true);
+  assert.deepEqual(fakePage.state.gotos, []);
+  assert.equal(fakePage.state.closed, false);
+  assert.equal(calls.some((call) => call.type === 'newPage'), false);
   assert.deepEqual(paths(calls), ['/ic-web/auth/userInfo', '/ic-web/roomMenu']);
 
   const userInfoCall = calls.find((call) => call.type === 'request');
@@ -128,6 +154,40 @@ test('categories navigate to the official entry, verify the session and whitelis
   assert.doesNotMatch(JSON.stringify(output), /must-not-leak/);
 });
 
+test('an anonymous session enters the official SSO URL and closes the page', async () => {
+  const fakePage = page();
+  const { context, calls } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
+  const output = await reader(context).categories();
+
+  assert.equal(output.state, 'not_connected');
+  // The heavy home page is never opened; the platform's own SSO URL is, over
+  // https even though the platform handed it out as http.
+  assert.deepEqual(fakePage.state.gotos.map((entry) => entry.url), [SSO_ENTRY_HTTPS]);
+  assert.equal(fakePage.state.gotos[0].options.waitUntil, 'commit');
+  assert.equal(fakePage.state.closed, true);
+  assert.deepEqual(paths(calls), [
+    '/ic-web/auth/userInfo',
+    '/ic-web/auth/address',
+    '/ic-web/auth/userInfo'
+  ]);
+});
+
+test('an unreadable or foreign SSO address falls back to the official entry', async () => {
+  for (const address of [
+    { code: 500, data: null },
+    { code: 0, data: 'https://evil.example/login' },
+    { code: 0, data: 'https://ic.lib.ustc.edu.cn:8443/x' },
+    { code: 0, data: 42 },
+    { code: 0, data: null }
+  ]) {
+    const fakePage = page();
+    const { context } = contextWith(siteHandler({ info: ANONYMOUS, address }), { page: fakePage });
+    assert.equal((await reader(context).categories()).state, 'not_connected');
+    assert.deepEqual(fakePage.state.gotos.map((entry) => entry.url), [ENTRY]);
+    assert.equal(fakePage.state.closed, true);
+  }
+});
+
 test('the page guard upgrades official HTTP logins and rejects other navigation', async () => {
   const fakePage = page();
   let guard = null;
@@ -135,18 +195,25 @@ test('the page guard upgrades official HTTP logins and rejects other navigation'
     assert.equal(pattern, '**/*');
     guard = handler;
   };
-  const { context } = contextWith(siteHandler(), { page: fakePage });
-  assert.equal((await reader(context).categories()).state, 'ok');
+  const { context } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
+  assert.equal((await reader(context).categories()).state, 'not_connected');
   assert.equal(typeof guard, 'function');
+  // The SSO URL the platform hands out is plain http on its own host and is
+  // entered over https, so the guard has nothing to upgrade on the first hop.
+  assert.equal(fakePage.state.gotos[0].url, SSO_ENTRY_HTTPS);
 
-  async function call(url, { navigation = true, method = 'GET' } = {}) {
+  async function call(url, { navigation = true, method = 'GET', frame = null, asMethod = false } = {}) {
     const log = [];
+    const request = {
+      url: () => url,
+      isNavigationRequest: () => navigation,
+      method
+    };
+    if (frame !== null) request.frame = () => ({ parentFrame: () => (frame === 'main' ? null : {}) });
     await guard({
-      request: {
-        url: () => url,
-        isNavigationRequest: () => navigation,
-        method
-      },
+      // Playwright exposes `request` as a method; a property-style object is
+      // the older shape.  Both must be enforced, never silently continued.
+      request: asMethod ? (() => request) : request,
       continue: async () => { log.push('continue'); },
       abort: async () => { log.push('abort'); },
       fulfill: async (value) => { log.push(value); }
@@ -157,10 +224,39 @@ test('the page guard upgrades official HTTP logins and rejects other navigation'
   assert.deepEqual(await call('http://ic.lib.ustc.edu.cn/authcenter/doAuth?ticket=x'), [
     { status: 307, headers: { location: 'https://ic.lib.ustc.edu.cn/authcenter/doAuth?ticket=x' } }
   ]);
+  assert.deepEqual(await call('http://ic.lib.ustc.edu.cn/authcenter/toLoginPage', { asMethod: true }), [
+    { status: 307, headers: { location: 'https://ic.lib.ustc.edu.cn/authcenter/toLoginPage' } }
+  ]);
+  assert.deepEqual(await call('https://evil.example/', { asMethod: true }), ['abort']);
   assert.deepEqual(await call('https://passport.ustc.edu.cn/login?service=x'), ['continue']);
   assert.deepEqual(await call('https://evil.example/'), ['abort']);
   assert.deepEqual(await call('http://cdn.example/file.js', { navigation: false }), ['continue']);
   assert.deepEqual(await call('http://ic.lib.ustc.edu.cn/authcenter/doAuth', { method: 'POST' }), ['abort']);
+  // The CAS login form lives in an iframe: a sub-frame document load is also
+  // reported as a navigation request and must not be blocked.
+  assert.deepEqual(await call('https://id.ustc.edu.cn/cas/login', { frame: 'child' }), ['continue']);
+  assert.deepEqual(await call('https://evil.example/', { frame: 'main' }), ['abort']);
+});
+
+test('a bare function on route.request never turns the guard into a pass-through', async () => {
+  const fakePage = page();
+  let guard = null;
+  fakePage.route = async (pattern, handler) => { guard = handler; };
+  const { context } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
+  await reader(context).categories();
+
+  const log = [];
+  await guard({
+    request: () => ({
+      url: () => 'https://evil.example/',
+      isNavigationRequest: () => true,
+      method: () => 'GET'
+    }),
+    continue: async () => { log.push('continue'); },
+    abort: async () => { log.push('abort'); },
+    fulfill: async (value) => { log.push(value); }
+  });
+  assert.deepEqual(log, ['abort']);
 });
 
 test('request-only contexts skip navigation and still read through the official API', async () => {
@@ -215,27 +311,172 @@ test('official large category identifiers survive discovery and the room query',
 
 test('navigation to an identity provider is reported as not connected', async () => {
   const fakePage = page({ finalUrl: 'https://passport.ustc.edu.cn/login?service=example' });
-  let requests = 0;
-  const { context } = contextWith(() => {
-    requests += 1;
-    assert.fail('API must not be requested after an identity redirect');
-  }, { page: fakePage });
+  const { context, calls } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
   const output = await reader(context).availability({ date: '2026-12-04', kindId: 1 });
   assert.equal(output.state, 'not_connected');
   assert.deepEqual(output.items, []);
-  assert.equal(requests, 0);
+  assert.deepEqual(paths(calls), ['/ic-web/auth/userInfo', '/ic-web/auth/address']);
   assert.equal(fakePage.state.closed, true);
 });
 
-test('stable CAS login screens stop without polling the library API', async () => {
+test('a CAS login form inside an iframe ends the attempt without further polling', async () => {
   for (const host of ['id.ustc.edu.cn', 'passport.ustc.edu.cn']) {
     let waits = 0;
-    const fakePage = page({ finalUrl: `https://${host}/login`, waitForTimeout: async () => { waits++; } });
-    const { context, calls } = contextWith(() => assert.fail('login wall must not be polled through userInfo'), { page: fakePage });
+    let reads = 0;
+    const fakePage = page({
+      finalUrl: `https://${host}/cas/login`,
+      waitForTimeout: async () => { waits++; },
+      passwordFrames: [false, true]
+    });
+    const { context, calls } = contextWith((url) => {
+      if (new URL(url).pathname === '/ic-web/auth/userInfo') reads += 1;
+      return siteHandler({ info: ANONYMOUS })(url);
+    }, { page: fakePage });
     assert.equal((await reader(context).categories()).state, 'not_connected');
-    assert.deepEqual(paths(calls), []);
-    assert.equal(waits, 2);
+    // The form is visible as soon as the page lands, so the platform API is
+    // read once (the session probe) and never polled again.
+    assert.deepEqual(paths(calls), ['/ic-web/auth/userInfo', '/ic-web/auth/address']);
+    assert.equal(reads, 1);
+    assert.equal(waits, 0);
   }
+});
+
+test('a page that lingers on the identity host while the redirect is in flight is not a login wall', async () => {
+  let reads = 0;
+  let polls = 0;
+  let signedIn = false;
+  const fakePage = page({
+    finalUrl: 'https://passport.ustc.edu.cn/login?service=example',
+    waitForTimeout: async () => {
+      polls += 1;
+      // The CAS redirect back to the official host takes far longer than
+      // three polls; the session only exists once the API reports code 0.
+      if (polls >= 6) {
+        fakePage.state.url = ENTRY;
+        signedIn = true;
+      }
+    }
+  });
+  const { context, calls } = contextWith((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/ic-web/auth/userInfo') {
+      reads += 1;
+      return json(signedIn ? { code: 0, data: { logonName: PRIVATE } } : ANONYMOUS);
+    }
+    if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
+    if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
+    assert.fail(`unexpected request ${url}`);
+  }, { page: fakePage });
+
+  const output = await reader(context).categories();
+  assert.equal(output.state, 'ok');
+  assert.deepEqual(output.items, only(MENU_ROWS));
+  assert.equal(polls, 6);
+  assert.equal(reads, 8);
+  assert.deepEqual(paths(calls).slice(-1), ['/ic-web/roomMenu']);
+});
+
+test('a transient read failure during verification does not end the session attempt', async () => {
+  let reads = 0;
+  const fakePage = page({ waitForTimeout: async () => {} });
+  const { context } = contextWith((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/ic-web/auth/userInfo') {
+      reads += 1;
+      if (reads === 1) return json(ANONYMOUS);
+      if (reads === 2) return json(null, { status: 500 });
+      return json({ code: 0, data: { logonName: PRIVATE } });
+    }
+    if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
+    if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
+    assert.fail(`unexpected request ${url}`);
+  }, { page: fakePage });
+
+  assert.equal((await reader(context).categories()).state, 'ok');
+  assert.equal(reads, 3);
+});
+
+test('the platform auth chain may pass over http on the official host', async () => {
+  let reads = 0;
+  const fakePage = page({
+    finalUrl: 'http://ic.lib.ustc.edu.cn/authcenter/doAuth/abc',
+    waitForTimeout: async () => {}
+  });
+  const { context } = contextWith((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/ic-web/auth/userInfo') {
+      reads += 1;
+      return json(reads === 1 ? ANONYMOUS : { code: 0, data: { logonName: PRIVATE } });
+    }
+    if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
+    if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
+    assert.fail(`unexpected request ${url}`);
+  }, { page: fakePage });
+
+  assert.equal((await reader(context).categories()).state, 'ok');
+});
+
+test('a redirect chain that outlives the navigation timeout still establishes the session', async () => {
+  let reads = 0;
+  let signedIn = false;
+  const timeout = new Error('page.goto: Timeout 15000ms exceeded.');
+  timeout.name = 'TimeoutError';
+  const fakePage = page({
+    finalUrl: 'https://id.ustc.edu.cn/cas/login?service=example',
+    gotoError: timeout,
+    waitForTimeout: async () => { signedIn = true; }
+  });
+  const { context } = contextWith((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/ic-web/auth/userInfo') {
+      reads += 1;
+      return json(signedIn ? { code: 0, data: { logonName: PRIVATE } } : ANONYMOUS);
+    }
+    if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
+    if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
+    assert.fail(`unexpected request ${url}`);
+  }, { page: fakePage });
+
+  // The page keeps running the CAS redirect after goto gave up; the session
+  // is accepted once the platform API reports code 0.
+  assert.equal((await reader(context).categories()).state, 'ok');
+  assert.equal(fakePage.state.closed, true);
+});
+
+test('a navigation timeout on an unrelated host is still a failure', async () => {
+  const timeout = new Error('page.goto: Timeout 15000ms exceeded.');
+  timeout.name = 'TimeoutError';
+  const fakePage = page({ finalUrl: 'https://evil.example/', gotoError: timeout });
+  const { context } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
+  assert.equal((await reader(context).categories()).state, 'failure');
+});
+
+test('a page on an unrelated host is a failure, not a login wall', async () => {
+  const fakePage = page({ finalUrl: 'https://evil.example/', waitForTimeout: async () => {} });
+  const { context, calls } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
+  assert.equal((await reader(context).categories()).state, 'failure');
+  assert.deepEqual(paths(calls), ['/ic-web/auth/userInfo', '/ic-web/auth/address']);
+});
+
+test('an exhausted budget is a timeout, never a claim that the account is signed out', async () => {
+  const flaky = page({ waitForTimeout: async () => { throw new Error('page detached'); } });
+  const flakyContext = contextWith((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/ic-web/auth/userInfo') return json(null, { status: 500 });
+    if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
+    assert.fail(`unexpected request ${url}`);
+  }, { page: flaky }).context;
+  const flakyOutput = await reader(flakyContext).categories();
+  assert.equal(flakyOutput.state, 'failure');
+  assert.equal(flakyOutput.reason, 'timeout');
+
+  // A 300 answer while the login chain is still in flight says nothing about
+  // the account; only a visible login form reports not connected.
+  const anonymous = page({ waitForTimeout: async () => { throw new Error('page detached'); } });
+  const anonymousContext = contextWith(siteHandler({ info: ANONYMOUS }), { page: anonymous }).context;
+  const anonymousOutput = await reader(anonymousContext).categories();
+  assert.equal(anonymousOutput.state, 'failure');
+  assert.equal(anonymousOutput.reason, 'timeout');
 });
 
 test('an aborted navigation that lands on an identity host is not connected', async () => {
@@ -243,7 +484,7 @@ test('an aborted navigation that lands on an identity host is not connected', as
     finalUrl: 'https://id.ustc.edu.cn/cas/login?service=example',
     gotoError: new Error('navigation aborted')
   });
-  const { context } = contextWith(() => assert.fail('no API'), { page: fakePage });
+  const { context } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
   const output = await reader(context).categories();
   assert.equal(output.state, 'not_connected');
   assert.equal(fakePage.state.closed, true);
@@ -251,7 +492,7 @@ test('an aborted navigation that lands on an identity host is not connected', as
 
 test('a navigation failure on the official entry is a failure', async () => {
   const fakePage = page({ gotoError: new Error('network down') });
-  const { context } = contextWith(() => assert.fail('no API'), { page: fakePage });
+  const { context } = contextWith(siteHandler({ info: ANONYMOUS }), { page: fakePage });
   const output = await reader(context).categories();
   assert.equal(output.state, 'failure');
   assert.equal(fakePage.state.closed, true);
@@ -264,7 +505,11 @@ test('an anonymous platform session is not connected and stops before the menu',
   }), { page: fakePage });
   const output = await reader(context).categories();
   assert.equal(output.state, 'not_connected');
-  assert.deepEqual(paths(calls), ['/ic-web/auth/userInfo']);
+  assert.deepEqual(paths(calls), [
+    '/ic-web/auth/userInfo',
+    '/ic-web/auth/address',
+    '/ic-web/auth/userInfo'
+  ]);
   assert.equal(fakePage.state.closed, true);
 });
 
@@ -417,7 +662,9 @@ test('availability maps occupancy, rules and opening data while dropping other p
   assert.equal(params.get('pageSize'), '20');
   assert.equal(params.get('kindIds'), '1');
   assert.equal(params.get('labId'), '');
-  assert.equal(fakePage.state.closed, true);
+  // The session was already established, so no page was opened for it.
+  assert.deepEqual(fakePage.state.gotos, []);
+  assert.equal(fakePage.state.closed, false);
 });
 
 test('an absent occupancy list is unknown and never reported as free', async () => {
@@ -680,6 +927,7 @@ test('a session that becomes ready during bounded polling is accepted', async ()
         ? json({ code: 300, data: null })
         : json({ code: 0, data: { logonName: PRIVATE } });
     }
+    if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
     if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
     assert.fail(`unexpected request ${url}`);
   };
@@ -786,6 +1034,7 @@ test('openSession coalesces concurrent callers and allows an in-flight SSO redir
             ? json({ code: 0, data: { logonName: PRIVATE } })
             : json({ code: 300, data: null });
         }
+        if (parsed.pathname === '/ic-web/auth/address') return json({ code: 0, data: SSO_ENTRY });
         if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
         if (parsed.pathname === '/ic-web/reserve') return json({ code: 0, count: 1, data: [{ devId: 101, devName: '101', kindId: 1 }] });
         assert.fail(`unexpected request ${rawUrl}`);
@@ -800,5 +1049,34 @@ test('openSession coalesces concurrent callers and allows an in-flight SSO redir
   assert.equal(cats.state, 'ok');
   assert.equal(avail.state, 'ok');
   assert.equal(newPageCalls, 1);
-  assert.equal(infoCalls, 1);
+  // One probe for the coalesced session, then the two reads that follow the
+  // SSO redirect while the page was still on the identity host.
+  assert.equal(infoCalls, 3);
+});
+
+test('a session that is already valid is never reopened by a later call', async () => {
+  let infoCalls = 0;
+  let newPageCalls = 0;
+  const context = {
+    async newPage() {
+      newPageCalls += 1;
+      throw new Error('a valid session must not open a page');
+    },
+    request: {
+      async get(rawUrl) {
+        const parsed = new URL(rawUrl);
+        if (parsed.pathname === '/ic-web/auth/userInfo') {
+          infoCalls += 1;
+          return json({ code: 0, data: { logonName: PRIVATE } });
+        }
+        if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
+        assert.fail(`unexpected request ${rawUrl}`);
+      }
+    }
+  };
+  const spaces = reader(context);
+  assert.equal((await spaces.categories()).state, 'ok');
+  assert.equal((await spaces.categories()).state, 'ok');
+  assert.equal(newPageCalls, 0);
+  assert.equal(infoCalls, 2);
 });

@@ -96,6 +96,7 @@ function server(options = {}) {
       bob: [{ logonName: 'bob', accNo: 'U2', status: 0, localstatus: 0 }]
     },
     config: [{ sysKey: 'resvCode', sysValue: '0' }],
+    address: { code: 0, data: 'http://ic.lib.ustc.edu.cn/authcenter/toLoginPage?redirectUrl=x' },
     post: { code: 0 },
     postText: null,
     postStatus: 200,
@@ -114,6 +115,7 @@ function route(state, url, method) {
   const failure = state.fail[path];
   if (failure) return json(failure.body ?? null, { status: failure.status ?? 500 });
   if (path === '/ic-web/auth/userInfo') return json(state.user);
+  if (path === '/ic-web/auth/address') return json(state.address);
   if (path === '/ic-web/reserve/resvInfo') {
     const page = Number(url.searchParams.get('page'));
     if (state.minePages) {
@@ -250,21 +252,20 @@ test('prepare freezes an exact plan without writing and exposes no private field
 
   assert.deepEqual(gets(calls).map((url) => url.pathname), [
     '/ic-web/auth/userInfo',
-    '/ic-web/auth/userInfo',
     '/ic-web/account/getMembers',
     '/ic-web/reserve',
     '/ic-web/reserve/resvInfo'
   ]);
   assert.equal(posts(calls).length, 0);
 
-  const availability = gets(calls)[3];
+  const availability = gets(calls)[2];
   assert.equal(availability.searchParams.get('resvDates'), '20261204');
   assert.equal(availability.searchParams.get('kindIds'), '1');
   assert.equal(availability.searchParams.get('sysKind'), '1');
   assert.equal(availability.searchParams.get('pageSize'), '50');
   assert.equal(availability.searchParams.get('labId'), '');
 
-  const mine = gets(calls)[4];
+  const mine = gets(calls)[3];
   assert.equal(mine.searchParams.get('beginDate'), '2026-12-04');
   assert.equal(mine.searchParams.get('endDate'), '2026-12-04');
   assert.equal(mine.searchParams.get('needStatus'), '0');
@@ -331,7 +332,6 @@ test('participants must resolve uniquely and active, while the signed-in account
   assert.equal(unknownPlan.state, 'invalid');
   assert.equal(unknownPlan.reason, 'participants');
   assert.deepEqual(gets(unknownRun.calls).map((url) => url.pathname), [
-    '/ic-web/auth/userInfo',
     '/ic-web/auth/userInfo',
     '/ic-web/account/getMembers'
   ]);
@@ -811,17 +811,55 @@ test('west agenda shows confirmed bookings for the week, not pending, rejected o
   assert.equal(posts(calls).length, 0);
 });
 
-test('the school browser page is reused, guarded, and closed before returning', async () => {
+test('an established session prepares without opening or guarding a page', async () => {
   const state = server();
   const page = fakePage();
   const { booking, calls } = bookingFor(state, { page });
   const output = await booking.prepare(input());
   assert.equal(output.state, 'ready');
-  assert.deepEqual(page.state.gotos.map((entry) => entry.url), [ENTRY]);
+  // The platform API already reports the session, so the browser is not used.
+  assert.deepEqual(page.state.gotos, []);
+  assert.equal(page.state.routePattern, undefined);
+  assert.equal(page.state.closed, false);
+  assert.equal(calls.filter((call) => call.type === 'newPage').length, 0);
+  assert.equal(posts(calls).length, 0);
+});
+
+test('an anonymous session opens the official SSO URL under the guard and closes it', async () => {
+  const state = server();
+  state.user = { code: 300, data: null };
+  const page = fakePage();
+  const { booking, calls } = bookingFor(state, { page });
+  const output = await booking.prepare(input());
+
+  assert.equal(output.state, 'not_connected');
+  assert.equal(output.requestSent, false);
+  // The platform's own SSO URL is entered directly, over https; the heavy home
+  // page is not.
+  assert.deepEqual(page.state.gotos.map((entry) => entry.url), [
+    state.address.data.replace('http://', 'https://')
+  ]);
   assert.equal(page.state.gotos[0].options.waitUntil, 'commit');
   assert.equal(page.state.routePattern, '**/*');
   assert.equal(page.state.closed, true);
   assert.equal(calls.filter((call) => call.type === 'newPage').length, 1);
+  assert.deepEqual(gets(calls).map((url) => url.pathname), [
+    '/ic-web/auth/userInfo',
+    '/ic-web/auth/address',
+    '/ic-web/auth/userInfo'
+  ]);
+  assert.equal(posts(calls).length, 0);
+});
+
+test('an unreadable SSO address falls back to the official entry page', async () => {
+  const state = server();
+  state.user = { code: 300, data: null };
+  state.address = { code: 500, data: null };
+  const page = fakePage();
+  const { booking } = bookingFor(state, { page });
+  assert.equal((await booking.prepare(input())).state, 'not_connected');
+  assert.deepEqual(page.state.gotos.map((entry) => entry.url), [ENTRY]);
+  assert.equal(page.state.closed, true);
 });
 
 test('readback display text is plain text and drops fields outside the whitelist', async () => {

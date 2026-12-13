@@ -1,33 +1,17 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
-import { once } from 'node:events';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { createBb, BbError } from '../src/bb.mjs';
+import { createBb } from '../src/bb.mjs';
 import { createBbActions } from '../src/bb-actions.mjs';
-import { conversationApproval } from '../src/approval.mjs';
+import { CONTENT, COURSE, createFake } from './fixtures/bb-browser.mjs';
 
-import { CONTENT, COURSE, NEW_ATTEMPT, OLD_ATTEMPT, createFake, sha } from './fixtures/bb-browser.mjs';
-
-const approve = async () => true;
-
-function makeBb(t, { dataDir = true } = {}) {
+function makeBb() {
   const fake = createFake();
-  const calls = [];
-  const holder = { context: fake.context };
-  const dir = dataDir ? mkdtempSync(join(tmpdir(), 'dsh-bb-test-')) : null;
-  if (dir) t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const bb = createBb({
-    withSchoolContext: async (callback) => {
-      calls.push(Date.now());
-      return callback(holder.context);
-    },
-    dataDir: dir ?? undefined
-  });
-  return { bb, fake, calls, dir, holder };
+  const bb = createBb({ withSchoolContext: callback => callback(fake.context) });
+  return { bb, fake };
 }
 
 function material() {
@@ -35,7 +19,7 @@ function material() {
 }
 
 test('reads courses and assignments within fixed paths without opening attempts', async (t) => {
-  const { bb, fake } = makeBb(t);
+  const { bb, fake } = makeBb();
   const courses = await bb.listCourses({});
   assert.equal(courses.count, 1);
   assert.equal(courses.courses[0].courseId, COURSE);
@@ -79,9 +63,8 @@ test('bulk status checks overlap four at a time and preserve catalogue order wit
 });
 
 test('inspect reports history without treating it as a new submission', async (t) => {
-  const { bb, fake } = makeBb(t);
+  const { bb, fake } = makeBb();
   fake.sim.history = true;
-  fake.sim.attempt = OLD_ATTEMPT;
   const result = await bb.inspectAssignment({
     courseId: COURSE,
     contentId: CONTENT,
@@ -96,465 +79,62 @@ test('inspect reports history without treating it as a new submission', async (t
   assert.equal(result.attemptTimeText, '26-12-2 上午10:00');
 });
 
-test('prepare freezes a local file and never uploads', async (t) => {
-  const { bb, fake } = makeBb(t);
-  const file = material();
-  const result = await bb.prepareSubmission({
-    courseId: COURSE,
-    contentId: CONTENT,
-    files: [file],
-    comment: 'synthetic comment'
-  });
-  assert.equal(result.state, 'ready');
-  assert.equal(result.canExecute, true);
-  assert.equal(result.durable, true);
-  assert.equal(fake.sim.posts, 0);
-  assert.equal(fake.sim.files, null);
-  assert.equal(result.files[0].filename, 'synthetic.pdf');
-  assert.equal(result.files[0].sha256, sha(Buffer.from('synthetic-submission')));
-});
-
-test('requires owner confirmation and exact digest before any write', async (t) => {
-  const { bb, fake } = makeBb(t);
-  const file = material();
-  const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
-  await assert.rejects(
-    bb.submitAssignment({ preparationId: prepared.preparationId, expectedSha256: prepared.contentSha256 }),
-    (error) => error instanceof BbError && error.code === 'confirmation_required'
-  );
-  await assert.rejects(
-    bb.submitAssignment({
-      preparationId: prepared.preparationId,
-      expectedSha256: '0'.repeat(64)
-    }, () => assert.fail('mismatched digest must not show the window')),
-    (error) => error instanceof BbError
-  );
-  assert.equal(fake.sim.posts, 0);
-  const status = await bb.submissionStatus({ preparationId: prepared.preparationId });
-  assert.equal(status.state, 'ready');
-});
-
-test('submits once, verifies a new attempt and never posts again', async (t) => {
-  const { bb, fake } = makeBb(t);
-  const file = material();
-  const prepared = await bb.prepareSubmission({
-    courseId: COURSE,
-    contentId: CONTENT,
-    files: [file],
-    comment: '中文附言：附件已核对。'
-  });
-  const result = await bb.submitAssignment({
-    preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256
-  }, approve);
-  assert.equal(result.state, 'verified', JSON.stringify({result:result.result,prepared}));
-  assert.equal(result.result.verified, true);
-  assert.equal(result.result.newAttemptId, NEW_ATTEMPT);
-  assert.equal(result.result.filesMatch, true);
-  assert.equal(fake.sim.posts, 1);
-
-  const again = await bb.submitAssignment({
-    preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256
-  }, () => assert.fail('a verified preparation must not prompt again'));
-  assert.equal(again.state, 'verified');
-  assert.equal(fake.sim.posts, 1, 'repeated submit must not POST again');
-});
-
-test('a Blackboard session expiring during confirmation is restored before sending the assignment once', async t => {
-  const fake = createFake();
-  let expired = false, recoveries = 0;
-  const request = fake.context.request.get;
-  fake.context.request.get = async (...args) => expired
-    ? { status: () => 401, headers: () => ({}) }
-    : request(...args);
-  const bb = createBb({ withSchoolContext: async (callback, { recover }) => {
-    try { return await callback(fake.context); }
-    catch (error) {
-      if (!recover || error.code !== 'authentication_required') throw error;
-      recoveries++;
-      expired = false;
-      return callback(fake.context);
-    }
-  } });
-  const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [material()] });
-  const result = await bb.submitAssignment({ preparationId: prepared.preparationId, expectedSha256: prepared.contentSha256 }, async () => {
-    expired = true;
-    return true;
-  });
-  assert.equal(result.state, 'verified');
-  assert.equal(recoveries, 1);
-  assert.equal(fake.sim.posts, 1);
-});
-
-test('a nonempty picker placeholder is blocked before POST; a legacy false-uncertain record does not block a fresh submission', async (t) => {
-  const { bb, fake, dir } = makeBb(t);
-  const args = { courseId: COURSE, contentId: CONTENT, files: [material()] };
-  async function submit() {
-    const p = await bb.prepareSubmission(args);
-    return bb.submitAssignment({ preparationId: p.preparationId, expectedSha256: p.contentSha256 }, approve);
-  }
-  fake.sim.pickerPlaceholder = 'unexpected';
-  const blocked = await submit();
-  assert.equal(blocked.state, 'stopped_before_write');
-  assert.equal(blocked.phase, 'materials_verified');
-  assert.match(blocked.result.message, /待传附件数量与准备记录不一致/);
-  assert.equal(fake.sim.posts, 0);
-
-  const journal = join(dir, 'bb-submissions.json');
-  const old = JSON.parse(readFileSync(journal, 'utf8'));
-  old.jobs[0].state = 'uncertain';
-  writeFileSync(journal, JSON.stringify(old));
-
-  fake.sim.pickerPlaceholder = 'empty';
-  const submitted = await submit();
-  assert.equal(submitted.state, 'verified');
-  assert.equal(submitted.result.newAttemptId, NEW_ATTEMPT);
-  assert.equal(fake.sim.posts, 1);
-  const prior = await bb.submissionStatus({ preparationId: blocked.preparationId, verify: true });
-  assert.equal(prior.state, 'stopped_before_write');
-});
-
-test('a failed reattempt stays uncertain before final POST, including after reloading the ledger', async t => {
-  for (const expectedPhase of ['new_attempt_requested', 'materials_verified']) {
-    await t.test(expectedPhase, async t => {
-      const { bb, fake, dir } = makeBb(t);
-      fake.sim.history = true;
-      fake.sim.attempt = OLD_ATTEMPT;
-      let openings = 0;
-      const get = fake.context.request.get;
-      fake.context.request.get = async url => {
-        if (new URL(url).searchParams.get('action') === 'newAttempt') {
-          openings++;
-          if (expectedPhase === 'new_attempt_requested') throw new Error('Connection lost opening attempt');
-        }
-        return get(url);
-      };
-      fake.sim.pickerPlaceholder = 'unexpected';
-      const args = { courseId: COURSE, contentId: CONTENT, files: [material()], resubmit: true };
-      const ready = await bb.prepareSubmission(args);
-      const result = await bb.submitAssignment({ preparationId: ready.preparationId, expectedSha256: ready.contentSha256 }, approve);
-      assert.equal(result.phase, expectedPhase);
-      assert.equal(result.state, 'uncertain');
-      assert.equal(openings, 1);
-      assert.equal(fake.sim.posts, 0);
-
-      const restarted = createBb({ dataDir: dir, withSchoolContext: fn => fn(fake.context) });
-      const fresh = await restarted.prepareSubmission(args);
-      await assert.rejects(restarted.submitAssignment({ preparationId: fresh.preparationId, expectedSha256: fresh.contentSha256 }, approve), /结果待核实/);
-      assert.equal(openings, 1);
-      assert.equal(fake.sim.posts, 0);
-    });
-  }
-});
-
-test('a preparation can only execute in the exact context that prepared it', async (t) => {
-  const { bb, fake, holder } = makeBb(t);
-  const file = material();
-  const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
-  const other = createFake();
-  holder.context = other.context;
-  await assert.rejects(
-    bb.submitAssignment({
-      preparationId: prepared.preparationId,
-      expectedSha256: prepared.contentSha256
-    }, () => assert.fail('a different school session must not prompt')),
-    (error) => error instanceof BbError && error.code === 'owner_mismatch'
-  );
-  assert.equal(other.sim.views, 0, 'owner mismatch must be rejected before any network read');
-  assert.equal(fake.sim.posts, 0);
-  const status = await bb.submissionStatus({ preparationId: prepared.preparationId });
-  assert.equal(status.state, 'ready');
-
-  holder.context = fake.context;
-  const result = await bb.submitAssignment({
-    preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256
-  }, approve);
-  assert.equal(result.state, 'verified');
-  assert.equal(fake.sim.posts, 1);
-});
-
-test('uncertain submission only recovers through read-only verification', async (t) => {
-  const { bb, fake, holder } = makeBb(t);
-  const file = material();
-  fake.sim.receiptWrong = true;
-  const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
-  const result = await bb.submitAssignment({
-    preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256
-  }, approve);
-  assert.equal(result.state, 'uncertain');
-  assert.equal(fake.sim.posts, 1);
-
-  const repeated = await bb.submitAssignment({
-    preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256
-  }, () => assert.fail('an uncertain preparation must not prompt again'));
-  assert.equal(repeated.state, 'uncertain');
-  assert.equal(fake.sim.posts, 1, 'an uncertain result must not be replayed');
-
-  const other = createFake();
-  holder.context = other.context;
-  const skipped = await bb.submissionStatus({
-    preparationId: prepared.preparationId,
-    verify: true
-  });
-  assert.equal(skipped.verificationSkipped, 'owner_mismatch');
-  assert.equal(skipped.state, 'uncertain');
-  assert.equal(other.sim.views, 0);
-  assert.equal(other.sim.downloads, 0);
-  holder.context = fake.context;
-  fake.sim.receiptWrong = false;
-  const verified = await bb.submissionStatus({
-    preparationId: prepared.preparationId,
-    verify: true
-  });
-  assert.equal(verified.state, 'verified');
-  assert.equal(verified.result.filesMatch, true);
-  assert.equal(fake.sim.posts, 1);
-});
-
-test('a known past deadline blocks submission unless late submission is allowed', async (t) => {
-  const { bb, fake } = makeBb(t);
-  const file = material();
-  fake.sim.formDue = '2000年1月1日 下午11:59';
-  const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
-  assert.equal(prepared.deadlineKnown, true);
-  assert.equal(prepared.canExecute, false);
-  const result = await bb.submitAssignment({
-    preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256
-  }, approve);
-  assert.equal(result.state, 'stopped_before_write');
-  assert.match(result.result.message, /作业已逾期/);
-  assert.equal(fake.sim.posts, 0);
-
-  const late = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file], allowLate: true });
-  const submitted = await bb.submitAssignment({
-    preparationId: late.preparationId,
-    expectedSha256: late.contentSha256
-  }, approve);
-  assert.equal(submitted.state, 'verified');
-  assert.equal(fake.sim.posts, 1);
-});
-
-test('duplicate preparation for the same frozen plan returns one id', async (t) => {
-  const { bb } = makeBb(t);
-  const file = material();
-  const first = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
-  const second = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
-  assert.equal(first.preparationId, second.preparationId);
-});
-
-test('a durable job cannot execute after the preparing process is gone', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-restart-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const first = createFake();
-  const writer = createBb({
-    withSchoolContext: async (callback) => callback(first.context),
-    dataDir: dir
-  });
-  const file = material();
-  const prepared = await writer.prepareSubmission({
-    courseId: COURSE,
-    contentId: CONTENT,
-    files: [file]
-  });
-
-  const second = createFake();
-  const reader = createBb({
-    withSchoolContext: async (callback) => callback(second.context),
-    dataDir: dir
-  });
-  await assert.rejects(
-    reader.submitAssignment({
-      preparationId: prepared.preparationId,
-      expectedSha256: prepared.contentSha256
-    }, () => assert.fail('a record from another process must not prompt')),
-    (error) => error instanceof BbError && error.code === 'owner_mismatch'
-  );
-  assert.equal(second.sim.views, 0);
-  assert.equal(second.sim.posts, 0);
-  const status = await reader.submissionStatus({ preparationId: prepared.preparationId });
-  assert.equal(status.state, 'ready');
-  assert.equal(status.ownerBound, false);
-});
-
-test('BB without a known deadline still requires an exact conversation decision for the prepared materials', async t => {
-  const {bb,fake}=makeBb(t);
-  fake.sim.formDue = '';
-  let decision='不提交', onApproval, shown, readOnly=false;
-  const agent={session:{header:{}}};
-  const approve=conversationApproval({get:key=>key==='userQuestions'?{async ask(request){
-    assert.equal(request.agent,agent);
-    [shown]=request.questions;
-    onApproval?.();
-    if(decision==='unavailable') throw Error('No DSH answerer');
-    return {answers:[{id:'bb',selected:[decision]}]};
-  }}:key==='sandboxPolicy'?{resolve:()=>({mode:readOnly?'read-only':'workspace-write'})}:undefined},{agent});
-  const actions=createBbActions({bb});
-  const draft=await actions.request({courseId:COURSE,contentId:CONTENT});
-  const ready=await actions.prepare({id:draft.id,files:[material()],comment:'核对附件'});
-  const sha256=ready.preparation.contentSha256;
-  const args={id:draft.id,sha256,authorized:true,confirmation:'approved'};
-  const confirm=signal=>actions.confirm(args,approve,signal??new AbortController().signal);
-  await assert.rejects(confirm(), /已取消/);
+test('手动链接仅保存作业目标，选附件后一次提交，无历史回读或重放', async () => {
+  const {bb,fake} = makeBb();
+  const actions = createBbActions({bb});
+  const link = await actions.request({courseId:COURSE, contentId:CONTENT});
+  assert.equal(link.state,'awaiting_materials');
   assert.equal(fake.sim.posts,0);
-  assert.equal(shown.id,'bb');
-  assert.equal(shown.intent.always,undefined);
-  assert.match(shown.detail,/作业："合成作业"\n    课程编号："_1_1"/);
-  assert.match(shown.detail,/截止：未识别/);
-  assert.match(shown.detail,/synthetic\.pdf.*核对附件/s);
-  decision='unavailable';
-  await assert.rejects(confirm(), /没有收到对话确认/);
-  assert.equal(fake.sim.posts,0);
-  const aborted = new AbortController();
-  aborted.abort();
-  decision='确认提交';
-  await assert.rejects(confirm(aborted.signal), /已失效/);
-  assert.equal(fake.sim.posts,0);
-  const during = new AbortController();
-  onApproval=()=>during.abort();
-  await assert.rejects(confirm(during.signal), /没有收到对话确认|已失效/);
-  assert.equal(fake.sim.posts,0);
-  onApproval=()=>{readOnly=true;};
-  await assert.rejects(confirm(), /只读/);
-  assert.equal(fake.sim.posts,0);
-  readOnly=false; onApproval=null;
-  const result=await confirm();
-  assert.equal(result.preparation.state,'verified');
-  await assert.rejects(confirm(), /不匹配/);
+  const input = {id:link.id,files:[material()],comment:'实验报告'};
+  const result = await actions.upload(input);
+  assert.equal(result.state,'submitted');
+  assert.equal(fake.sim.posts,1);
+  assert.equal(fake.sim.views,2);
+  assert.equal(fake.sim.downloads,0);
+  assert.deepEqual(actions.list(),[]);
+  assert.doesNotMatch(JSON.stringify(result),/synthetic.pdf|实验报告|sha256|receipt|preparation/);
+  await assert.rejects(actions.upload(input),/失效/);
   assert.equal(fake.sim.posts,1);
 });
 
-function workerDirectory(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-concurrent-'));
-  const cleanup = [];
-  t.after(async () => {
-    await Promise.all(cleanup.map(stop => stop()));
-    rmSync(dir, {recursive:true, force:true});
-  });
-  return {dir, cleanup};
-}
-
-async function startWorker({dir, cleanup}) {
-  const child = fork(new URL('./fixtures/bb-approval-worker.mjs', import.meta.url), [dir], {execArgv:[]});
-  const exited = once(child, 'exit');
-  cleanup.push(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await exited;
-  });
-  function next(type) {
-    return new Promise((resolve, reject) => {
-      const onExit = () => reject(new Error(`BB worker exited before ${type}`));
-      const onMessage = (message) => {
-        if (message.type !== type && message.type !== 'error') return;
-        child.off('message', onMessage);
-        child.off('exit', onExit);
-        if (message.type === 'error') reject(new Error(message.message));
-        else resolve(message);
-      };
-      child.on('message', onMessage);
-      child.once('exit', onExit);
-    });
-  }
-  await next('ready');
-  return {
-    next,
-    send: (type, value) => child.send({type, value}),
-    async stop() { child.disconnect(); await exited; },
-    async crash() { child.kill(); assert.deepEqual(await exited, [null, 'SIGTERM']); }
-  };
-}
-
-test('two processes sharing a BB profile only open one approval and send one POST', { timeout: 8_000 }, async (t) => {
-  const shared = workerDirectory(t);
-  const a = await startWorker(shared);
-  const b = await startWorker(shared);
-
-  const aPrepared = a.next('prepared'), bPrepared = b.next('prepared');
-  a.send('prepare');
-  b.send('prepare');
-  const [first, second] = await Promise.all([aPrepared, bPrepared]);
-  assert.notEqual(first.preparationId, second.preparationId, 'each process prepared in its own school session');
-  assert.equal(first.sha256, second.sha256, 'the material and official baseline are identical');
-
-  const parentApproval = a.next('window'), parentOutcome = a.next('outcome'), childOutcome = b.next('outcome');
-  a.send('confirm');
-  await parentApproval;
-  b.send('confirm');
-  const blocked = await childOutcome;
-  assert.deepEqual(blocked, {type:'outcome', code:'approval_pending', approvals:0, posts:0});
-
-  a.send('decision', 'approved');
-  assert.deepEqual(await parentOutcome, {type:'outcome', state:'verified', approvals:1, posts:1});
-  const repeat = b.next('outcome');
-  b.send('confirm');
-  assert.deepEqual(await repeat, {type:'outcome', code:'already_verified', approvals:0, posts:0});
-  await Promise.all([a.stop(), b.stop()]);
+test('换号后旧链接不可提交',async()=>{
+  const {bb,fake}=makeBb();
+  const actions=createBbActions({bb});
+  const {id}=await actions.request({courseId:COURSE,contentId:CONTENT});
+  actions.clear();
+  await assert.rejects(actions.upload({id,files:[material()]}),/失效/);
+  assert.equal(fake.sim.posts,0);
 });
 
-test('cancelling a shared BB approval lets another process request a new one', { timeout: 8_000 }, async (t) => {
-  const shared = workerDirectory(t);
-  const a = await startWorker(shared);
-  const b = await startWorker(shared);
-
-  const aPrepared = a.next('prepared'), bPrepared = b.next('prepared');
-  a.send('prepare');
-  b.send('prepare');
-  await Promise.all([aPrepared, bPrepared]);
-  const aWindow = a.next('window'), aOutcome = a.next('outcome');
-  a.send('confirm');
-  await aWindow;
-  a.send('decision', 'cancelled');
-  const cancelled = await aOutcome;
-  assert.equal(cancelled.posts, 0);
-  assert.equal(cancelled.approvals, 1);
-  assert.match(cancelled.message, /已取消/);
-
-  const bWindow = b.next('window'), bOutcome = b.next('outcome');
-  b.send('confirm');
-  await bWindow;
-  b.send('decision', 'approved');
-  assert.deepEqual(await bOutcome, {type:'outcome', state:'verified', approvals:1, posts:1});
-  await Promise.all([a.stop(), b.stop()]);
+test('重交、迟交选项仍按校方页面判断；同一份作业不并发发送',async()=>{
+  const {bb,fake}=makeBb();
+  const submit=options=>bb.submitAssignment({courseId:COURSE,contentId:CONTENT,files:[material()],...options});
+  fake.sim.formDue='2000年1月1日 下午11:59';
+  await assert.rejects(submit(),/截止/);
+  assert.equal(fake.sim.posts,0);
+  const first=submit({allowLate:true});
+  await assert.rejects(submit({allowLate:true}),/正在提交/);
+  assert.equal((await first).state,'submitted');
+  await assert.rejects(submit({allowLate:true}),/重交/);
+  assert.equal((await submit({allowLate:true,resubmit:true})).state,'submitted');
+  assert.equal(fake.sim.posts,2);
+  assert.equal(fake.sim.downloads,0);
 });
 
-test('a crashed BB confirmer blocks only until its approval lease expires', { timeout: 8_000 }, async (t) => {
-  const shared = workerDirectory(t);
-  const a = await startWorker(shared);
-  const prepared = a.next('prepared');
-  a.send('prepare');
-  const {preparationId} = await prepared;
-  const aWindow = a.next('window');
-  a.send('confirm');
-  await aWindow;
-  const journal = JSON.parse(readFileSync(join(shared.dir, 'bb-submissions.json'), 'utf8'));
-  const deadline = journal.jobs.find(job => job.id === preparationId).approval.expiresAt;
-  assert.ok(deadline > Date.now() && deadline <= Date.now() + 120_000);
-  await a.crash();
-
-  const b = await startWorker(shared);
-  const bPrepared = b.next('prepared');
-  b.send('prepare');
-  await bPrepared;
-  const blocked = b.next('outcome');
-  b.send('confirm');
-  assert.deepEqual(await blocked, {type:'outcome', code:'approval_pending', approvals:0, posts:0});
-
-  // Advance only the worker's clock, not the persisted lease or system time.
-  b.send('clock', deadline + 1);
-  const bWindow = b.next('window'), recovered = b.next('outcome');
-  b.send('confirm');
-  await bWindow;
-  b.send('decision', 'approved');
-  assert.deepEqual(await recovered, {type:'outcome', state:'verified', approvals:1, posts:1});
-  await b.stop();
+test('提交表单夹带额外附件时中止，网络结果不明时不自动再发',async()=>{
+  const {bb,fake}=makeBb();
+  const input={courseId:COURSE,contentId:CONTENT,files:[material()]};
+  fake.sim.pickerPlaceholder='unexpected';
+  assert.equal((await bb.submitAssignment(input)).state,'stopped_before_write');
+  assert.equal(fake.sim.posts,0);
+  fake.sim.pickerPlaceholder=null;
+  fake.sim.postStatus=503;
+  assert.equal((await bb.submitAssignment(input)).state,'uncertain');
+  assert.equal(fake.sim.posts,1);
 });
 
 test('inspectAssignment detects unsubmitted and draft upload forms without opening attempts', async (t) => {
-  const { bb, fake } = makeBb(t);
+  const { bb, fake } = makeBb();
   const unsubmitted = await bb.inspectAssignment({ courseId: COURSE, contentId: CONTENT });
   assert.equal(unsubmitted.pageKind, 'upload_form');
   assert.equal(unsubmitted.submissionState, 'not_submitted');
@@ -655,8 +235,8 @@ test('listAssignments with checkStatus checks submitted, unsubmitted, and group 
   assert.match(result.assignments[2].statusNote, /小组作业/);
 });
 
-test('submitDirect verifies the official receipt with no deadline or additional confirmation', async (t) => {
-  const { fake, bb } = makeBb(t);
+test('absolute path directly sends the selected file, without a stored copy or a receipt download', async (t) => {
+  const { fake, bb } = makeBb();
   fake.sim.formDue = '';
   fake.sim.pickerPlaceholder = 'empty';
   const actions = createBbActions({ bb });
@@ -676,16 +256,18 @@ test('submitDirect verifies the official receipt with no deadline or additional 
     /文件为空/
   );
 
+  await assert.rejects(actions.submitDirect({ filePaths: ['relative.pdf'] }), /绝对路径/);
   const submitted = await actions.submitDirect({
     courseId: COURSE,
     contentId: CONTENT,
     filePaths: [reportPath],
     comment: '直交测试'
   });
-  assert.equal(submitted.busy, false);
-  assert.equal(submitted.preparation.state, 'verified');
-  assert.equal(submitted.preparation.lateNow, null);
-  assert.equal(submitted.preparation.result.newAttemptId, NEW_ATTEMPT);
+  assert.equal(submitted.state,'submitted');
+  assert.equal(fake.sim.views,1);
+  assert.equal(fake.sim.downloads,0);
+  assert.deepEqual(actions.list(),[]);
+  assert.deepEqual(readdirSync(tempDir).sort(),['empty.txt','synthetic.pdf']);
   assert.equal(fake.sim.posts, 1);
   assert.equal(fake.sim.files[0].name, 'synthetic.pdf');
 });
@@ -835,6 +417,15 @@ function termAgendaContext(portal) {
   };
 }
 
+test('guest help course is a login challenge, not a roster mismatch or a successful list', async () => {
+  const { bb, scanned } = termAgendaContext(`
+    <a class="logout topLevel" id="topframe.login.label" href="/webapps/login/">登录</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_10_1">帮助课</a>`);
+  await assert.rejects(bb.listCourses(), { code: 'authentication_required' });
+  await assert.rejects(bb.agenda({ term:'2025FA', courseCodes:['CS101'] }), { code: 'authentication_required' });
+  assert.deepEqual(scanned, []);
+});
+ 
 test('BB agenda keeps only the official schedule term, excluding old and future courses', async () => {
   const portal = `
     <select id="termFilter"><option value="2024FA">2024FA</option><option selected value="2026SP">2026SP</option></select>
@@ -872,6 +463,36 @@ test('BB agenda uses marked current term but never selects the newest historical
   assert.deepEqual(byNewest.scanned, []);
 });
 
+test('教务选课限定 BB 扫描范围：门户无学期时按数字课号、字母课号及课程全名匹配', async () => {
+  const {bb,scanned} = termAgendaContext(`
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">001007.02: BB名称</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_2_1">CS101B.01: 平台课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_3_1">大学物理（上）</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_4_1">CS102.01: 平台课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_5_1">历史选修</a>`);
+  const result = await bb.agenda({term:'2025FA',courseCodes:['001007','cs101b','PH101'],courseNames:['大学物理(上)','平台课程'],rosterComplete:true});
+  assert.deepEqual(scanned,['_1_1','_2_1','_3_1']);
+  assert.equal(result.items.length,3);
+  assert.equal(result.complete,true);
+});
+
+test('教务同名重修排除过往学期，不用同名猜教学班；原学期课程 ID 可以消歧', async () => {
+  const portal = ['CS101.01.2024FA: 数学','数学','数学','未选课号','CS102.01.2025FA: 同期未选','物理'].map((name,i)=>
+    '<a href="/webapps/blackboard/execute/launcher?type=Course&id=_'+(i+1)+'_1">'+name+'</a>').join('');
+  const scope = {term:'2025FA',courseCodes:['CS101','PHYS1'],courseNames:['数学','物理'],rosterComplete:true};
+  const first = termAgendaContext(portal);
+  assert.equal((await first.bb.agenda(scope)).complete,false);
+  assert.deepEqual(first.scanned,['_6_1']);
+  const second = termAgendaContext(portal);
+  await second.bb.agenda({...scope,knownIds:['_1_1','_3_1']});
+  assert.deepEqual(second.scanned,['_3_1','_6_1']);
+  const absent = termAgendaContext(portal);
+  const result = await absent.bb.agenda({...scope,courseNames:['其他'],courseCodes:['OTHER1']});
+  assert.equal(result.fault.code,'bb_roster_unmatched');
+  assert.equal(result.complete,false);
+  assert.deepEqual(absent.scanned,[]);
+});
+
 test('BB agenda does not include a term-less class just because its code matches', async () => {
   const { bb, scanned } = termAgendaContext(`
     <a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">MATH1001.01: 线性代数</a>
@@ -880,6 +501,17 @@ test('BB agenda does not include a term-less class just because its code matches
   assert.equal(result.term, '2025FA');
   assert.deepEqual(scanned, []);
   assert.deepEqual(result.items, []);
+});
+
+test('BB distinguishes missing course labels from unknown current term and recognizes explicit underscore labels',async()=>{
+  const link = name => '<a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">'+name+'</a>';
+  const unlabeled=termAgendaContext(link('微积分'));
+  assert.equal((await unlabeled.bb.agenda({term:'2025FA'})).fault.code,'bb_term_unrecognized');
+  assert.deepEqual(unlabeled.scanned,[]);
+  const labeled=termAgendaContext(link('MA1001_01_2025FA: 微积分'));
+  assert.equal((await labeled.bb.agenda()).fault.code,'bb_current_term_unknown');
+  await labeled.bb.agenda({term:'2025FA'});
+  assert.deepEqual(labeled.scanned,['_1_1']);
 });
 
 test('BB course listings expose parsed terms and fall back to portal term headings', async () => {

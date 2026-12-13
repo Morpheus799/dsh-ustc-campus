@@ -16,14 +16,15 @@ const ISSUE_URL_RE = /^https:\/\/github\.com\/TwinJades\/dsh-ustc-campus\/issues
 
 export const LIMITS = Object.freeze({ title: 120, body: 4000 });
 const REPORTABLE_TOOLS = new Set([
+  'campus_agenda',
   'school_timetable_status', 'school_timetable', 'school_grade_terms', 'school_grades', 'school_exams',
   'calendar_list', 'calendar_edit', 'campus_public_search', 'course_reviews', 'campus_shuttle',
   'library_space_categories', 'library_space_availability', 'library_request_booking', 'library_booking_status', 'library_my_reservations',
   'hs_library_categories', 'hs_library_availability', 'hs_library_my_reservations', 'hs_library_request_booking', 'hs_library_request_cancel', 'hs_library_booking_status',
   'youth_list_activities', 'youth_activity_detail', 'youth_credits_attendance', 'youth_request_enroll', 'youth_request_cancel', 'youth_action_status',
-  'bb_list_courses', 'bb_list_assignments', 'bb_inspect_assignment', 'bb_submit_assignment', 'bb_request_submission', 'bb_submission_status',
+  'bb_list_courses', 'bb_list_assignments', 'bb_inspect_assignment', 'bb_submit_assignment', 'bb_request_submission',
   'campus_feed_feedback', 'campus_tune_feed_topic', 'campus_custom_feeds', 'campus_save_event',
-  'campus_submit_bb', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action',
+  'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action',
   ...DESKTOP_FAULT_TOOLS
 ]);
 const KINDS = Object.freeze({

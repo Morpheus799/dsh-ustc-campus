@@ -43,8 +43,7 @@ export function FeedProfileDialog({
     try {
       const data = await campusApi('feed-profile');
       setProfile(data);
-      const merged = Array.from(new Set([...(data?.pinnedInterests ?? []), ...localInterests]));
-      setTags(merged);
+      setTags(data?.pinnedInterests ?? localInterests);
     } catch (err) {
       setErrorMsg(err.message);
     }

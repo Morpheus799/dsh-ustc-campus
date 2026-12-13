@@ -8,6 +8,7 @@ const { outputFiles: [artifact] } = await build({
   format: 'cjs',
   target: 'chrome130',
   external: ['react'],
+  loader: { '.png': 'dataurl' },
   jsx: 'transform',
   jsxFactory: 'React.createElement',
   jsxFragment: 'React.Fragment'

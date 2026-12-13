@@ -203,15 +203,23 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     return tasks;
   }
 
+  let owner = '';
+  function hiddenKey(id, school = false) {
+    if (!owner) return id;
+    const scoped = owner + ':' + id;
+    if (store.hidden[id]?.school && store.hidden[id].id !== id) throw new LocalItemError('找不到对应的日程');
+    if (school || store.hidden[id]?.school || store.hidden[scoped]?.school) return scoped;
+    return id;
+  }
   function hiddenIds() {
-    return new Set(Object.keys(store.hidden));
+    return new Set(Object.values(store.hidden).filter(row => row && (!row.school || store.hidden[hiddenKey(row.id)] === row)).map(row => row.id));
   }
 
   function findItems({ keyword, id } = {}, { includeSchool = false } = {}) {
     if (id !== undefined) {
       const key = identifier(id);
       const item = Object.hasOwn(store.items, key) ? store.items[key] : null;
-      const hidden = Object.hasOwn(store.hidden, key) ? store.hidden[key] : null;
+      const hidden = Object.hasOwn(store.hidden, hiddenKey(key)) ? store.hidden[hiddenKey(key)] : null;
       return { items: item ? [copy(item)] : [], hidden: hidden && (includeSchool || !hidden.school) ? [copy(hidden)] : [], warnings: warning() };
     }
     if (keyword != null && typeof keyword !== 'string') throw new LocalItemError('关键词须为文本');
@@ -226,7 +234,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
       .map(copy).sort(comparePersonal);
     const hidden = Object.values(store.hidden)
       .filter(item => isObject(item) && typeof item.title === 'string' && matches(item)
-        && (includeSchool || item.school !== true))
+        && (item.school !== true || (includeSchool && store.hidden[hiddenKey(item.id)] === item)))
       .map(copy)
       .sort((a, b) => (b.hiddenAt ?? 0) - (a.hiddenAt ?? 0));
     return { items, hidden, warnings: warning() };
@@ -258,7 +266,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     if (action === 'update') {
       const current = store.items[id];
       if (!current) {
-        const hidden = store.hidden[id];
+        const hidden = store.hidden[hiddenKey(id)];
         if (hidden?.school === true && includeSchool !== true) {
           throw new LocalItemError('只能修改本地新建的日程；导入日程不会被改动');
         }
@@ -292,12 +300,12 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     }
 
     if (action === 'restore') {
-      const hidden = store.hidden[id];
+      const hidden = store.hidden[hiddenKey(id)];
       if (!hidden) {
         if (store.items[id]) return { status: 'already_restored', item: copy(store.items[id]) };
         throw new LocalItemError('找不到可恢复的日程');
       }
-      const { [id]: removed, ...rest } = store.hidden;
+      const { [hiddenKey(id)]: removed, ...rest } = store.hidden;
       if (removed.imported === true && removed.school === true && includeSchool !== true) {
         throw new LocalItemError('找不到可恢复的日程');
       }
@@ -319,7 +327,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
       persist({ ...store, items: rest, hidden: { ...store.hidden, [id]: tombstone } });
       return { status: 'removed', item: copy(removed), restorable: true };
     }
-    const hidden = store.hidden[id];
+    const hidden = store.hidden[hiddenKey(id)];
     if (hidden) {
       if (hidden.school === true && includeSchool !== true) {
         throw new LocalItemError('该日期查不到这个条目；请先在安排中确认后再删除');
@@ -358,7 +366,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
         allDay: Boolean(entry.allDay),
         hiddenAt: now()
       };
-    persist({ ...store, hidden: { ...store.hidden, [id]: tombstone } });
+    persist({ ...store, hidden: { ...store.hidden, [hiddenKey(id, school)]: tombstone } });
     return {
       status: 'hidden_imported',
       hidden: copy(tombstone),
@@ -366,5 +374,6 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     };
   }
 
-  return { mutate, findItems, entriesIn, taskBoard, hiddenIds, warnings: warning };
+  return { mutate, findItems, entriesIn, taskBoard, hiddenIds, warnings: warning,
+    setOwner(key) { owner = key; } };
 }

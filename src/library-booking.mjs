@@ -104,7 +104,7 @@ import {
 } from './library-spaces.mjs';
 import { LIBRARY_RESULT_LINK } from './result-links.mjs';
 import { shDate } from './calendar.mjs';
-import { makeFault } from './faults.mjs';
+import { makeFault, timedOut } from './faults.mjs';
 
 const CAMPUS = '西区图书馆';
 const TIME_ZONE = 'Asia/Shanghai';
@@ -547,16 +547,21 @@ async function readUserInfo(context) {
 }
 
 
-// The shared session opener confirms the site and session but deliberately
-// does not expose the account.  The private userInfo read below provides the
-// accNo used for account binding; it is never put on a public result.
+// The shared session opener verifies the session through the platform's own
+// API and hands back the account it just read.  Binding the plan to that same
+// read avoids a second round trip that could fail on its own; the account is
+// never put on a public result.
 async function openBookingSession(context) {
   const session = await openSession(context);
   if (session.kind !== 'ok') return session;
   if (session.user) return session;
-  const info = await readUserInfo(context);
-  if (info.kind !== 'ok') return info;
-  const user = identityUser(info.data);
+  let data = session.data;
+  if (!data) {
+    const info = await readUserInfo(context);
+    if (info.kind !== 'ok') return info;
+    data = info.data;
+  }
+  const user = identityUser(data);
   if (!user) return { kind: 'failure' };
   return { kind: 'ok', user };
 }
@@ -1127,7 +1132,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       if (accepts(returned)) return returned;
       return fallback('failure');
     } catch (error) {
-      return fallback(isNotConnected(error) ? 'not_connected' : 'failure');
+      return fallback(isNotConnected(error) ? 'not_connected' : 'failure', timedOut(error) ? 'timeout' : undefined);
     }
   }
 
@@ -1414,11 +1419,12 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     },
 
     agenda({ from, through }) {
+      const failed = (state,reason) => ({state,complete:false,entries:[],...(reason && {reason})});
       return scoped(async context => {
         const session = await openBookingSession(context);
-        if (session.kind !== 'ok') return { state: upstreamState(session.kind), complete: false, entries: [] };
+        if (session.kind !== 'ok') return failed(upstreamState(session.kind),session.reason);
         const mine = await readMineAll(context, from, through);
-        if (mine.kind !== 'ok') return { state: upstreamState(mine.kind), complete: false, entries: [] };
+        if (mine.kind !== 'ok') return failed(upstreamState(mine.kind),mine.reason ?? mine.kind);
         const entries = [];
         let complete = true;
         for (const raw of mine.rows) {
@@ -1436,7 +1442,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
             date, start, end, source: CAMPUS, location: item.resources[0]?.labName ?? '', url: LIBRARY_RESULT_LINK.url });
         }
         return { state: entries.length ? 'ok' : 'empty', complete, entries };
-      }, state => ({ state, complete: false, entries: [] }),
+      }, failed,
       result => Array.isArray(result?.entries));
     },
 

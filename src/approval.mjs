@@ -1,5 +1,4 @@
 const questions = {
-  bb: '把这些附件提交到 Blackboard？',
   library: '提交这笔西区图书馆预约？',
   hs_library_book: '提交这笔高新园区图书馆预约？',
   hs_library_cancel: '取消这笔高新园区图书馆预约？',

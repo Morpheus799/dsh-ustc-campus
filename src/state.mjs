@@ -279,7 +279,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         const zone = normalizeCampusZone(`${row.location ?? ''} ${text}`);
         if (zone) campusZones.add(zone);
       }
-      const complete = ((useAuto && trusted?.complete === true) || ahead.imported.length > 0) && !ahead.truncated && !ahead.warnings.length;
+      const complete = (useAuto && trusted?.fingerprint ? trusted.complete === true : ahead.imported.length > 0) && !ahead.truncated && !ahead.warnings.length;
       recommendationAgenda = { ...ahead, trusted, complete, useAuto, intentTopics: [...intentTopics], campusZones: [...campusZones] };
     }
     return recommendationAgenda;
@@ -315,7 +315,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       if (feedSnapshots.size >= FEED_SNAPSHOT_LIMIT) feedSnapshots.delete(feedSnapshots.keys().next().value);
       feedSnapshots.set(key, snapshot);
     }
-    const { items, sources, availableSources } = snapshot.result;
+    const { items, sources, availableSources, fault } = snapshot.result;
     const total = items.length;
     const paginated = options.page != null || options.pageSize != null;
     const rawSize = options.pageSize == null ? 20 : Number(options.pageSize);
@@ -323,7 +323,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const totalPages = Math.ceil(total / pageSize);
     const page = paginated ? Math.max(1, Math.min(totalPages, Math.trunc(Number(options.page) || 1))) : 1;
     const visible = paginated ? items.slice((page - 1) * pageSize, page * pageSize) : items;
-    return { sources, availableSources: Array.isArray(availableSources) ? availableSources : sources,
+    return { sources, ...(fault && {fault}), availableSources: Array.isArray(availableSources) ? availableSources : sources,
       total, page, pageSize, totalPages, hasMore: page < totalPages,
       items: visible.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
@@ -417,6 +417,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     return recommender.getProfile();
   }
   function setFeedAccount(accountKey) {
+    localItems.setOwner(accountKey ? createHash('sha256').update(accountKey).digest('hex') : 'signed-out');
     const result = recommender.setAccountKey(accountKey);
     if (result.status !== 'unchanged') invalidateRecommendations();
     return result;

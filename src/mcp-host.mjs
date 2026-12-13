@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { DAY, localMidnight, shDate } from './calendar.mjs';
 import { safeHttpUrl, sanitizeText } from './public-fetch.mjs';
 import { CampusInputError } from './state.mjs';
+import { queries } from './planning.mjs';
 import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
@@ -35,6 +36,7 @@ import {
   MAX_TIMETABLE_ENTRIES,
   MAX_UNSCHEDULED,
   RANGE_LIMIT_DAYS,
+  campusOperationTimeout,
   SERVER_NAME,
   SOURCE_URL,
   TIMETABLE_WARNING_RE
@@ -45,9 +47,6 @@ import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from '.
 
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
 const IPC_CONNECTION_TIMEOUT_MS = 5_000;
-const READ_TIMEOUT_MS = 25_000;
-const BATCH_TIMEOUT_MS = 45_000;
-const UPLOAD_TIMEOUT_MS = 60_000;
 const EDIT_ACTIONS = new Set(['create', 'update', 'remove', 'restore']);
 const FEED_FEEDBACK_ACTIONS = new Set([
   'like', 'dislike', 'open', 'impression',
@@ -895,35 +894,26 @@ function unavailableEdit() {
  * authorized operations here only, each with bounded input and a known-field
  * output. There is deliberately no catch-all operation.
  */
-const bbStatusMessages = {
-  awaiting_materials: '请先选择这份作业的附件；尚未提交。',
-  ready: '附件已准备，请在原对话确认后提交。',
-  processing: '正在处理本次提交，请稍候。',
-  executing: '正在提交并核对官方记录，请稍候。',
-  verified: '已提交并在 Blackboard 记录中核实成功。',
-  stopped_before_write: '提交请求未发出。',
-  uncertain: '提交状态暂未核实，请用 bb_submission_status 或查看 Blackboard 官方记录；不要重复提交。'
-};
-export function bbFeedback({ id, assignment, preparation: p, busy, state: status, message, fault }) {
-  if (status === 'not_found') return { state: status, id, message };
-  const state = busy ? 'processing' : p?.state ?? 'awaiting_materials';
-  const detail = (state === 'stopped_before_write' || state === 'uncertain') ? p.result?.message : null;
-  const summary = bbStatusMessages[state];
-  const resolvedFault = fault ?? p?.fault ?? (state === 'uncertain' ? makeFault('uncertain', 'bb_receipt_uncertain') : null);
+/** Only Blackboard's own pages may be named as an assignment's review link. */
+const BB_REVIEW_URL = /^https:\/\/(?:www\.)?bb\.ustc\.edu\.cn\//;
+/** The only outcomes a direct submission may report; anything else is an unknown outcome. */
+const BB_SUBMIT_STATES = new Set(['submitted', 'uncertain', 'stopped_before_write']);
+
+/**
+ * The assignment a Blackboard result may name.  Attachment paths, file details,
+ * comments and receipts stay in the host whatever the service returned.
+ */
+function bbAssignment(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const courseId = sanitizeText(raw.courseId, 64);
+  const contentId = sanitizeText(raw.contentId, 64);
+  if (!courseId || !contentId) return null;
+  const reviewUrl = sanitizeText(raw.reviewUrl, 300);
   return {
-    id,
-    assignment,
-    state,
-    message: detail ? `${summary} ${detail}` : summary,
-    ...(resolvedFault ? { fault: resolvedFault } : {}),
-    preparation: p ? {
-      state: p.state,
-      receipt: p.state === 'verified' ? {
-        attemptId: p.result.newAttemptId,
-        submittedAt: p.result.submittedAtText,
-        attachmentCount: p.result.attachmentCount
-      } : null
-    } : null
+    courseId,
+    contentId,
+    title: sanitizeText(raw.title, 300),
+    reviewUrl: BB_REVIEW_URL.test(reviewUrl) ? reviewUrl : null
   };
 }
 export function libraryFeedback(result) {
@@ -975,6 +965,12 @@ export function createHostHandlers(ctx) {
   handlers['calendar-edit'] = (args) => (
     ctx?.ustcCampus ? calendarEdit(ctx.ustcCampus, args) : unavailableEdit()
   );
+  if (typeof ctx?.ustcCampus?.plan === 'function') {
+    for (const name of Object.keys(queries)) handlers[name] = args => {
+      if (queries[name][1].from) boundedRange(args);
+      return ctx.ustcCampus.plan(name,args);
+    };
+  }
   if (ctx?.ustcBb) {
     const bb=ctx.ustcBb;
     handlers['bb-courses']=({keyword='',term=''})=>wrapBbCall(()=>bb.listCourses({keyword,term}));
@@ -982,15 +978,22 @@ export function createHostHandlers(ctx) {
     if(typeof bb.inspectAssignment==='function') {
       handlers['bb-inspect']=({courseId,contentId,includeAttachmentNames=false})=>wrapBbCall(()=>bb.inspectAssignment({courseId,contentId,includeAttachmentNames:includeAttachmentNames===true}));
     }
-    handlers['bb-request']=async ({courseId,contentId})=>{
-      const res=await wrapBbCall(async()=>bbFeedback(await bb.request({courseId,contentId})));
-      return res;
-    };
-    if(typeof bb.submitDirect==='function') {
-      handlers['bb-submit']=async ({courseId,contentId,filePaths,comment='',resubmit=false,allowLate=false})=>
-        wrapBbCall(async()=>bbFeedback(await bb.submitDirect({courseId,contentId,filePaths,comment,resubmit,allowLate})));
-    }
-    handlers['bb-status']=async ({id})=>wrapBbCall(async()=>bbFeedback(await bb.status(id)));
+    handlers['bb-request']=({courseId,contentId})=>wrapBbCall(async()=>{
+      const result=await bb.request({courseId,contentId});
+      const id=sanitizeText(result?.id,64);
+      const assignment=bbAssignment(result?.assignment);
+      return id && assignment
+        ? {id,assignment,state:'awaiting_materials',message:sanitizeText(result.message,300)}
+        : null;
+    });
+    handlers['bb-submit']=({courseId,contentId,filePaths,comment='',resubmit=false,allowLate=false})=>
+      wrapBbCall(async()=>{
+        const result=await bb.submitDirect({courseId,contentId,filePaths,comment,resubmit,allowLate});
+        const assignment=bbAssignment(result?.assignment);
+        return assignment && BB_SUBMIT_STATES.has(result.state)
+          ? {state:result.state,message:sanitizeText(result.message,300),assignment}
+          : null;
+      });
   }
   if (ctx?.ustcGrades) {
     handlers['grade-terms'] = () => ctx.ustcGrades.terms();
@@ -1059,6 +1062,7 @@ export function createHostHandlers(ctx) {
       const items = feed.items.slice(offset, offset + limit);
       return {
         items,
+        ...(feed.fault && {fault:feed.fault}),
         total: feed.items.length,
         offset,
         nextOffset: offset + items.length < feed.items.length ? offset + items.length : null,
@@ -1220,8 +1224,7 @@ export async function createCampusPipe({ handlers } = {}) {
 
       let value;
       try {
-        const opTimeout = request.op === 'bb-submit' ? UPLOAD_TIMEOUT_MS
-          : request.op === 'bb-assignments' && args.checkStatus === true ? BATCH_TIMEOUT_MS : READ_TIMEOUT_MS;
+        const opTimeout = campusOperationTimeout(request.op, args);
         timer = setTimeout(drop, opTimeout + 1_000);
         timer.unref?.();
         value = await withTimeout(
@@ -1376,6 +1379,7 @@ export async function apply(ctx) {
 
   try {
     const registration=buildMcpRegistration(pipe,dataDir);
+    if (handlers.campus_agenda) registration.env.CAMPUS_MCP_PLANNER='1';
     if(handlers['bb-courses']) registration.env.CAMPUS_MCP_BB='1';
     if(handlers['grade-read']) registration.env.CAMPUS_MCP_GRADES='1';
     if(handlers['library-space-availability']) registration.env.CAMPUS_MCP_LIBRARY='1';

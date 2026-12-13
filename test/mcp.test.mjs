@@ -18,7 +18,8 @@ import {
 } from '../src/mcp-host.mjs';
 import { parseCalendar } from '../src/calendar.mjs';
 import { openCampus } from '../src/state.mjs';
-import { createBbActions } from '../src/bb-actions.mjs';
+import { createCampusTransit } from '../src/campus-transit.mjs';
+import { createPlanner } from '../src/planning.mjs';
 import { GradesError } from '../src/grades.mjs';
 import { ExamsError } from '../src/exams.mjs';
 
@@ -229,31 +230,33 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   assert.equal(serialized.includes('evil.example'), false);
 });
 
-test('BB MCP supports inspecting, direct file-path submission, and optional owner review request', async t => {
+test('BB MCP 路径直交只回传结果与作业，手选准备单只回传校园页链接', async t => {
   const id = '38e82d1f-9b11-4da8-8a20-36ab17482a8f';
   const calls=[];
   const listCalls=[];
   const inspectCalls=[];
   const submitCalls=[];
-  let status='uncertain';
-  const assignment={title:'合成作业',reviewUrl:'https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=_1_1&content_id=_2_1&mode=view'};
+  const assignment={courseId:'_1_1',contentId:'_2_1',title:'合成作业',reviewUrl:'https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=_1_1&content_id=_2_1&mode=view'};
   const entry=await registrationFor(t,async()=>null,{bb:{
     listCourses:async()=>({courses:[{id:'_1_1',title:'合成课程'}]}),
     listAssignments:async args=>{listCalls.push(args);return {courseId:args.courseId,assignments:[{contentId:'_2_1',submissionState:args.checkStatus?'not_submitted':'not_checked'}]};},
     inspectAssignment:async args=>{inspectCalls.push(args);return {courseId:args.courseId,contentId:args.contentId,title:'合成作业',reviewUrl:assignment.reviewUrl,pageKind:'upload_form',submissionState:'not_submitted',submitted:false};},
-    request:async args=>{calls.push(args);return {id,assignment,preparation:calls.length===1?null:{state:status}};},
-    submitDirect:async args=>{submitCalls.push(args);return {id,assignment,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:args.filePaths.length}}};},
-    status:async()=>({id,assignment,preparation:{state:status,comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:status==='verified'?{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}:{message:'待传附件数量与准备记录不一致。'}}}),
+    request:async args=>{calls.push(args);return {id,assignment,state:'awaiting_materials',message:'尚未提交，请在校园页选择附件。',busy:false,filePaths:['D:/tmp/private.pdf']};},
+    submitDirect:async args=>{submitCalls.push(args);return {state:'submitted',message:'已提交到 Blackboard。',assignment,filePaths:args.filePaths,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00'}}};}
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
   assert(names.includes('bb_request_submission'));
   assert(names.includes('bb_inspect_assignment'));
   assert(names.includes('bb_submit_assignment'));
+  assert.equal(names.includes('bb_submission_status'),false);
   const direct=parseText(await client.callTool({name:'bb_submit_assignment',arguments:{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf']}}));
-  assert.equal(direct.state,'verified');
-  assert.equal(direct.preparation.receipt.attachmentCount,1);
-  assert.equal(direct.review.url,assignment.reviewUrl);
+  assert.deepEqual(direct,{
+    state:'submitted',
+    message:'已提交到 Blackboard。',
+    assignment,
+    review:{kind:'official_record_page',label:'在 Blackboard 查看该作业和提交记录',url:assignment.reviewUrl}
+  });
   assert.deepEqual(submitCalls,[{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'',resubmit:false,allowLate:false}]);
   const listed=parseText(await client.callTool({name:'bb_list_assignments',arguments:{courseId:'_1_1',checkStatus:true}}));
   assert.equal(listed.assignments[0].submissionState,'not_submitted');
@@ -263,42 +266,14 @@ test('BB MCP supports inspecting, direct file-path submission, and optional owne
   assert.equal(inspected.review.url,assignment.reviewUrl);
   assert.deepEqual(inspectCalls,[{courseId:'_1_1',contentId:'_2_1',includeAttachmentNames:false}]);
   const reply=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
-  assert.equal(reply.id,id);assert.equal(reply.preparation,null);
-  assert.equal(reply.state,'awaiting_materials');
-  assert.match(reply.message,/尚未提交/);
-  assert.equal(reply.review.url,`https://ustc-campus.invalid/bb/${id}`);
+  assert.deepEqual(reply,{
+    id,
+    assignment,
+    state:'awaiting_materials',
+    message:'尚未提交，请在校园页选择附件。',
+    review:{kind:'local',label:'在校园页选择 BB 作业附件',url:`https://ustc-campus.invalid/bb/${id}`}
+  });
   assert.deepEqual(calls,[{courseId:'_1_1',contentId:'_2_1'}]);
-  const repeated=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
-  assert.equal(repeated.state,'uncertain');
-  assert.match(repeated.message,/bb_submission_status/);
-  assert.equal(repeated.preparation.receipt,null);
-  const uncertain=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
-  assert.equal(uncertain.state,'uncertain');
-  assert.equal(uncertain.preparation.receipt,null);
-  assert.equal(uncertain.review.url,assignment.reviewUrl);
-  status='stopped_before_write';
-  const stopped=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
-  assert.equal(stopped.state,'stopped_before_write');
-  assert.match(stopped.message,/提交请求未发出。 待传附件数量与准备记录不一致。/);
-  status='verified';
-  const receipt=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
-  assert.deepEqual(receipt.preparation,{state:'verified',receipt:{attemptId:'_3_1',submittedAt:'10:00',attachmentCount:1}});
-  assert.equal(receipt.state,'verified');
-  assert.match(receipt.message,/核实成功/);
-  assert.equal(receipt.review.kind,'official_record_page');
-  assert.equal(receipt.review.url,assignment.reviewUrl);
-  assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE-COMMENT|private-name/);
-});
-
-test('BB MCP missing submission status is a structured not_found result', async t => {
-  const id = '00000000-0000-0000-0000-000000000000';
-  const bb = createBbActions({ bb: {} });
-  const entry = await registrationFor(t, async () => null, { bb });
-  const client = await connect(t, entry);
-  const result = await client.callTool({ name: 'bb_submission_status', arguments: { id } });
-  assert.notEqual(result.isError, true);
-  const out = parseText(result);
-  assert.deepEqual({ state: out.state, id: out.id, message: out.message }, await bb.status(id));
 });
 
 test('school grades default to summary and library occupancy does not imply bookability over stdio', async t => {
@@ -927,7 +902,7 @@ test('教务结构变化可上报，权限与登录等待不误报', async t => 
   }
 });
 
-test('Blackboard 直交响应超时提示查官方回执而不重发', async t => {
+test('Blackboard 路径直交超时结果不明，不能据此判断提交失败', async t => {
   let writes = 0;
   const client = await connect(t, await registrationFor(t, null, { bb: {
     submitDirect: async () => {
@@ -939,7 +914,8 @@ test('Blackboard 直交响应超时提示查官方回执而不重发', async t =
     courseId: '_1_1', contentId: '_2_1', filePaths: ['D:/tmp/lab.pdf']
   } }));
   assert.equal(result.state, 'uncertain');
-  assert.match(result.message, /不要重复提交/);
+  assert.match(result.message, /结果不明/);
+  assert.match(result.message, /不能据此判断/);
   assert.equal(result.report?.args?.kind, 'uncertain');
   assert.equal(new URL(result.review.url).searchParams.get('content_id'), '_2_1');
   assert.equal(writes, 1);
@@ -1940,4 +1916,156 @@ test('school_timetable_status and MCP tools emit sanitized report offers strictl
     assert.equal(shuttle.state, 'unavailable');
     assert.equal(shuttle.report?.args?.kind, 'upstream');
   }
+});
+test('campus_agenda 经 stdio 端到端：只读、输入校验、分页与脱敏', async t => {
+  const at = (date, clock) => Date.parse(`${date}T${clock}:00+08:00`);
+  const entries = [
+    { id: 'school_1', kind: 'course', title: '高等数学', date: '2026-12-07', start: at('2026-12-07', '10:00'), end: at('2026-12-07', '11:40'), allDay: false, location: '二教 201', source: '学校教务', teacher: 'PRIVATE-TEACHER', url: 'https://jw.ustc.edu.cn/private' },
+    { id: 'local_1', kind: 'task', title: '交报告', date: '2026-12-08', start: at('2026-12-08', '23:59'), end: at('2026-12-08', '23:59'), allDay: false, location: '', source: '本地日程', notes: 'PRIVATE-NOTE' }
+  ];
+  const open = [{ id: 'bb_1', title: '数值作业', courseTitle: '数值分析', date: '2026-12-08', time: '23:59', status: 'not_submitted', dueAt: '2026-12-08T23:59:00+08:00', url: 'https://www.bb.ustc.edu.cn/private' }];
+  const planner = createPlanner({
+    readAgenda: async ({ from, through }) => ({
+      from,
+      through,
+      timezone: 'Asia/Shanghai',
+      entries,
+      unscheduled: [],
+      truncated: false,
+      warnings: [],
+      freshness: { school: { at: 1, stale: false }, exams: { at: 2, stale: false }, youth: { at: 3, stale: false }, reservations: { at: 4, stale: false }, assignments: { at: 5, stale: false } },
+      school: { complete: true },
+      exams: { complete: true },
+      youth: { complete: true },
+      reservations: { complete: true },
+      assignments: { complete: true, open, completed: [] }
+    })
+  });
+  const entry = await registrationFor(t, async () => null, { campus: { plan: (name, args) => planner(name, args) } });
+  const client = await connect(t, entry);
+
+  const { tools } = await client.listTools();
+  const names = tools.map((tool) => tool.name);
+  const tool = tools.find((candidate) => candidate.name === 'campus_agenda');
+  assert.ok(tool, 'campus_agenda');
+  assert.equal(tool.annotations?.readOnlyHint, true);
+  assert.equal(tool.annotations?.openWorldHint, true);
+  assert.ok(tool.description.length > 0);
+  for (const name of ['campus_find_free_slots', 'bb_my_assignments', 'school_training_progress']) {
+    assert.equal(names.includes(name), false, name);
+  }
+
+  const agenda = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-08' } }));
+  assert.equal(agenda.state, 'ok');
+  assert.equal(agenda.complete, true);
+  assert.deepEqual(agenda.items.map((row) => row.title), ['高等数学', '交报告', '数值作业']);
+  assert.deepEqual(agenda.review, { kind: 'local', label: '打开本地日历', url: 'https://ustc-campus.invalid/result?date=2026-12-07' });
+  assert.equal(JSON.stringify(agenda).includes('PRIVATE'), false);
+  assert.equal(JSON.stringify(agenda).includes('school_1'), false);
+
+  const page1 = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-08', limit: 2 } }));
+  assert.deepEqual(page1.items.map((row) => row.title), ['高等数学', '交报告']);
+  assert.equal(page1.total, 3);
+  assert.equal(page1.truncated, true);
+  assert.equal(page1.nextOffset, 2);
+  const page2 = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-08', offset: page1.nextOffset, limit: 2 } }));
+  assert.deepEqual(page2.items.map((row) => row.title), ['数值作业']);
+  assert.equal(page2.total, 3);
+  assert.equal(page2.truncated, false);
+  assert.equal(page2.nextOffset, null);
+
+  const tooLong = await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-01', through: '2027-01-05' } });
+  assert.equal(tooLong.isError, true);
+  assert.match(tooLong.content[0].text, /31 天/);
+  const missing = await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07' } });
+  assert.equal(missing.isError, true);
+  const unknownKey = await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-07', includeDemo: true } });
+  assert.equal(unknownKey.isError, true);
+
+  const guarded = createHostHandlers({ ustcCampus: { plan: () => assert.fail('越界区间不应到达 planner') } });
+  assert.throws(() => guarded.campus_agenda({ from: '2026-12-01', through: '2027-01-05' }), /31/);
+});
+
+test('campus_agenda 在来源不完整时经 stdio 明确标注 partial，且不提供故障上报', async t => {
+  const planner = createPlanner({
+    readAgenda: async ({ from, through }) => ({
+      from,
+      through,
+      timezone: 'Asia/Shanghai',
+      entries: [],
+      unscheduled: [],
+      truncated: false,
+      warnings: [],
+      freshness: { school: { at: 1, stale: false }, exams: { at: 2, stale: false }, youth: { at: 3, stale: false }, reservations: { at: 4, stale: false }, assignments: { at: 5, stale: false } },
+      school: { complete: true },
+      exams: { complete: false },
+      youth: { complete: true },
+      reservations: { complete: true },
+      assignments: { complete: false, open: [], completed: [] }
+    })
+  });
+  const entry = await registrationFor(t, async () => null, { campus: { plan: (name, args) => planner(name, args) } });
+  const client = await connect(t, entry);
+
+  const agenda = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-07' } }));
+  assert.equal(agenda.state, 'partial');
+  assert.equal(agenda.complete, false);
+  assert.match(agenda.message, /考试、BB 作业未完整核对/);
+  assert.equal(agenda.report, undefined);
+});
+
+test('班车调休字段经 stdio 保留：调休上班、法定节假日与手动覆盖', async t => {
+  const page = (dayType) => `<!doctype html>
+<html>
+  <body>
+    <input type="radio" checked name="category" value="校园班车" />
+    <input type="radio" checked name="week[]" value="${dayType}" />
+    <div id="select_tip_msg">2026年8月30日运行。</div>
+    <div class="transit-list"><ul class="mui-table-view">
+      <li><button>东区</button><i class="fa fa-caret-right"></i><button>西区</button>
+        <div><h5>发车时间：</h5><p>${dayType === '工作日' ? '7:30' : '11:35'}</p></div>
+      </li>
+    </ul></div>
+  </body>
+</html>`;
+  const transit = createCampusTransit({
+    now: () => Date.parse('2026-12-02T12:00:00+08:00'),
+    fetch: async (url) => {
+      const holiday = new URL(String(url)).searchParams.getAll('week[]').includes('节假日');
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html; charset=utf-8' },
+        text: async () => page(holiday ? '节假日' : '工作日')
+      };
+    }
+  });
+  const entry = await registrationFor(t, async () => null, { transit: { read: (query) => transit.read(query) } });
+  const client = await connect(t, entry);
+  const firstTime = (branch) => branch.departures?.[0]?.time ?? branch.routes?.[0]?.departures?.[0]?.time;
+  const trip = { fromCampus: '东区', toCampus: '西区', date: '2026-10-10' };
+
+  const both = parseText(await client.callTool({ name: 'campus_shuttle', arguments: trip }));
+  assert.equal(both.state, 'needs_schedule_type');
+  assert.deepEqual([both.autoScheduleType, both.dayBasis, both.dayBadge], ['workday', 'makeup_workday', '调休班']);
+  assert.equal(firstTime(both.schedules.workday), '07:30');
+  assert.equal(firstTime(both.schedules.holiday), '11:35');
+
+  const makeup = parseText(await client.callTool({ name: 'campus_shuttle', arguments: { ...trip, scheduleType: 'workday' } }));
+  assert.equal(makeup.state, 'ok');
+  assert.equal(firstTime(makeup), '07:30');
+  assert.deepEqual([makeup.autoScheduleType, makeup.dayBasis, makeup.dayBadge], ['workday', 'makeup_workday', '调休班']);
+
+  const override = parseText(await client.callTool({ name: 'campus_shuttle', arguments: { ...trip, scheduleType: 'holiday' } }));
+  assert.equal(override.state, 'ok');
+  assert.equal(override.dayType, 'holiday');
+  assert.equal(firstTime(override), '11:35');
+  assert.deepEqual([override.autoScheduleType, override.dayBasis, override.dayBadge], ['workday', 'manual_override', '节假日']);
+
+  const holiday = parseText(await client.callTool({ name: 'campus_shuttle', arguments: { fromCampus: '东区', toCampus: '西区', date: '2026-10-01' } }));
+  assert.equal(holiday.state, 'needs_schedule_type');
+  assert.deepEqual([holiday.autoScheduleType, holiday.dayBasis, holiday.dayBadge], ['holiday', 'holiday_calendar', '国庆节']);
+
+  const weekday = parseText(await client.callTool({ name: 'campus_shuttle', arguments: { fromCampus: '东区', toCampus: '西区', date: '2026-12-03' } }));
+  assert.deepEqual([weekday.autoScheduleType, weekday.dayBasis, weekday.dayBadge], ['workday', 'weekend_rule', '工作日']);
 });

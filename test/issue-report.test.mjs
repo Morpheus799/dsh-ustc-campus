@@ -335,7 +335,7 @@ test('campus_report_issue waits for userQuestions and is bound to the live conse
     let answer = '公开发送到 GitHub';
     const questions = [];
     const ctx = {
-      ustcCampus: {}, ustcBb: {}, ustcLibraryBooking: {}, ustcHsLibrary: {}, ustcYouthActions: {},
+      ustcCampus: {}, ustcLibraryBooking: {}, ustcHsLibrary: {}, ustcYouthActions: {},
       tools: { register: tool => registered.set(tool.name, tool) },
       inject(deps, callback) { if (deps.includes('userQuestions')) scopes.push(callback); },
       get(key) {
@@ -366,7 +366,7 @@ test('campus_report_issue waits for userQuestions and is bound to the live conse
   });
   const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(events[0], { step: 'before', names: ['campus_save_event'] });
-  assert.deepEqual(events[1].names, ['campus_save_event', 'campus_report_issue', 'campus_submit_bb', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action']);
+  assert.deepEqual(events[1].names, ['campus_save_event', 'campus_report_issue', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action']);
   assert.deepEqual(events[1].modes, ['automatic', 'bug', 'suggestion']);
   assert.ok(!events[1].parameters.includes('confirm') && !events[1].parameters.includes('approved'));
   assert.deepEqual(events.slice(2, 5).map(e => [e.origin, e.state]), [['subagent', 'unavailable'], ['main', 'cancelled'], ['main', 'invalid']]);
@@ -422,7 +422,7 @@ test('desktop faults can be reported from the main conversation and native tools
           return { state: 'saved', item: { id, title: 'x', date: '2026-12-08' } };
         }
       },
-      ustcBb: {}, ustcLibraryBooking: {
+      ustcLibraryBooking: {
         confirm: async ({ planId }) => {
           if (planId === 'uncertain-plan') return { state: 'uncertain', planId, message: '待核实', requestSent: true };
           if (planId === 'rejected-plan') return { state: 'rejected', planId, message: '已满', requestSent: true };

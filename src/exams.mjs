@@ -611,7 +611,7 @@ export function createExams({ withSchoolContext, cache } = {}) {
 
   async function read(input = {}) {
     const range = readRange(input);
-    const all = await snapshot();
+    const all = await snapshot({ force: input.force === true });
     if (!all) fail('学校会话已变化或暂不可用，请重新查询考试安排。', 'not_connected');
     const entries = all.entries.filter(({ date }) => date >= range.from && date <= range.through);
     return { ...all, ...range, state: entries.length ? 'ok' : 'empty', entries,

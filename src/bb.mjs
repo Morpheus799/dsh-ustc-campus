@@ -1,28 +1,6 @@
-/**
- * Blackboard (BB) assignment reader and submission gate.
- *
- * Everything here runs inside a Playwright BrowserContext supplied by the
- * owner through `withSchoolContext(callback)`.  This module never creates a
- * browser, never reads cookies or credentials, and never logs page data.  It
- * only visits fixed BB HTTPS paths.
- *
- * The write path follows the contract observed on the school's Blackboard
- * Original assignment form: a prepared, account-local frozen plan; a per
- * assignment write lock; the `submit_requested` state is persisted before the
- * native POST is allowed; the result is confirmed by a fresh read-only history
- * page plus downloaded attachment SHA-256.  A repeated call never POSTs again,
- * and an uncertain outcome must be resolved read-only.
- */
-
-import { createHash, randomBytes } from 'node:crypto';
-import {
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync
-} from 'node:fs';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+// The school owns the authenticated context. Keep attachments only for the
+// current form submission; never persist or replay a BB write.
+import { createHash } from 'node:crypto';
 import { makeFault } from './faults.mjs';
 import { load } from 'cheerio';
 import { mapLimited } from './concurrency.mjs';
@@ -30,13 +8,8 @@ import { shanghaiEpoch } from './public-fetch.mjs';
 
 export const BB_ORIGIN = 'https://www.bb.ustc.edu.cn';
 export const BB_PORTAL_PATH = '/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1';
-const BB_PHASES = Object.freeze([
-  'prepared', 'preflight', 'new_attempt_requested', 'materials_verified', 'submit_requested'
-]);
-
 const BB_HOSTS = new Set(['www.bb.ustc.edu.cn', 'bb.ustc.edu.cn']);
 const ASSIGNMENT_PATH = '/webapps/assignment/uploadAssignment';
-const DOWNLOAD_PATH = '/webapps/assignment/download';
 const CONTENT_PATHS = new Set([
   '/webapps/blackboard/content/listContent.jsp',
   '/webapps/blackboard/content/launchLink.jsp'
@@ -59,15 +32,12 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_COMMENT_CHARS = 10_000;
 const MAX_DESCRIPTION_CHARS = 3_000;
 const MAX_TITLE_CHARS = 300;
-const MAX_PREPARATION_MS = 24 * 60 * 60 * 1000;
-const APPROVAL_LEASE_MS = 120_000; // Longer than the conversation approval timeout.
 const REQUEST_TIMEOUT_MS = 12_000;
 const REVIEW_TIMEOUT_MS = 8_000;
 const HISTORY_TIMEOUT_MS = 30_000;
 const AGENDA_SCAN_MS = 18_000;
 const MAX_REDIRECTS = 5;
 const SENSITIVE_QUERY = ['nonce', 'csrf', 'session', 'password', 'ticket', 'token'];
-const PHASE_RANK = new Map(BB_PHASES.map((phase, index) => [phase, index]));
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
 export class BbError extends Error {
@@ -80,11 +50,6 @@ export class BbError extends Error {
 
 function requireValue(condition, message, code = 'invalid_input') {
   if (!condition) throw new BbError(message, code);
-}
-
-function stoppedBeforeWrite({ phase, plan }) {
-  return phase === 'preflight' || (phase === 'materials_verified'
-    && plan.resubmit === false && plan.baseline.kind === 'new_form');
 }
 
 function boundedInt(value, fallback, min, max, label) {
@@ -101,18 +66,6 @@ function boundedText(value, max, label) {
 
 function sha256(data) {
   return createHash('sha256').update(data).digest('hex');
-}
-
-function canonicalJson(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-function digest(value) {
-  return sha256(Buffer.from(canonicalJson(value), 'utf8'));
 }
 
 function cleanText(value, max = MAX_TITLE_CHARS) {
@@ -166,7 +119,9 @@ function loginTarget(url) {
 
 function looksLikeLoginHtml(html, url) {
   if (loginTarget(safeUrl(url))) return true;
-  return /<input[^>]+type\s*=\s*["']?password/i.test(html)
+  // The guest portal is HTTP 200 and includes a real course link for public help.
+  return /<a\b[^>]*\bid\s*=\s*["']topframe\.login\.label["']/i.test(html)
+    || /<input[^>]+type\s*=\s*["']?password/i.test(html)
     || /<form[^>]+id\s*=\s*["']loginForm["']/i.test(html)
     || /统一身份认证|统一认证|用户登录|账号登录/i.test(html);
 }
@@ -264,7 +219,7 @@ async function fetchPage(context, rawUrl, { timeout = REQUEST_TIMEOUT_MS, stopAt
 }
 
 const TERM_CODE = /^20\d{2}(?:FA|SP|SU|WI)$/;
-const TERM_IN_TEXT = /\b(20\d{2})(FA|SP|SU|WI)\b/i;
+const TERM_IN_TEXT = /(?<![A-Za-z0-9])(20\d{2})(FA|SP|SU|WI)(?![A-Za-z0-9])/i;
 
 export function termCodeFromLabel(raw) {
   const text = cleanText(raw, 200);
@@ -296,7 +251,8 @@ export function termCodeFromLabel(raw) {
 function parseCourseIdentity(raw) {
   const text = cleanText(raw, MAX_TITLE_CHARS);
   const colon = text.search(/[:：]/);
-  const identifier = colon > 0 ? text.slice(0, colon).trim() : '';
+  const labeled = /^([a-z0-9]+(?:[._-]\d+)?(?:[._-]20\d{2}(?:FA|SP|SU|WI))?)\s+/i.exec(text);
+  const identifier = colon > 0 ? text.slice(0, colon).trim() : labeled?.[1] ?? '';
   const local = identifier ? TERM_IN_TEXT.exec(identifier) : null;
   const remote = local ? null : TERM_IN_TEXT.exec(text);
   const match = local ?? remote;
@@ -304,7 +260,7 @@ function parseCourseIdentity(raw) {
   let courseCode = null;
   if (identifier) {
     const prefix = identifier.slice(0, local ? local.index : identifier.length).replace(/[._\s-]+$/, '');
-    const match = /^([A-Za-z][A-Za-z0-9]{1,19})(?:[._-]\d+)?$/.exec(prefix);
+    const match = /^((?=[A-Za-z0-9]*\d)[A-Za-z0-9]{2,64})(?:[._-]\d+)?$/.exec(prefix);
     if (match) courseCode = match[1].toUpperCase();
   }
   return { term, courseCode };
@@ -358,10 +314,14 @@ function parseCourses(html) {
       let term = identity.term;
       if (!term) {
         const list = $(anchor).closest('ul');
-        const heading = list.length
-          ? list.parent().prevAll('h3, h4').filter((_, node) => /termHeading/i.test($(node).attr('class') ?? '')).first()
-          : null;
-        if (heading?.length) term = termCodeFromLabel(heading.text());
+        if (list.length) {
+          for (const block of [list, list.parent()]) {
+            const heading = block.prevAll('h2, h3, h4, [class*="termHeading"]').first();
+            if (!heading.length) continue;
+            if (/termHeading/i.test(heading.attr('class') ?? '')) term = termCodeFromLabel(heading.text());
+            break;
+          }
+        }
       }
       courses.set(identifier, {
         courseId: identifier,
@@ -659,7 +619,7 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
           dueText: dueRaw ? [dueRaw] : [],
           dueTextAvailable: Boolean(dueRaw),
           dueAt: deadline(dueRaw),
-          nextAction: isBlankForm ? 'ready_to_prepare_submission' : 'review_existing_draft',
+          nextAction: isBlankForm ? 'ready_to_submit' : 'review_existing_draft',
           note: isBlankForm
             ? '已核对只读作业页：当前显示空白提交表单且无已有提交记录，尚未提交。'
             : '页面存在未提交草稿或已有作答尝试，请先在 BB 核对。'
@@ -728,6 +688,37 @@ function confirmedSubmission(review) {
     && review.submissionState === 'historical_attempt_present';
 }
 
+// The teaching roster is authoritative. A BB term can disqualify a
+// historical section, but a missing BB term is not evidence of absence.
+function matchRoster(portal, term, scope) {
+  const normalize = s => s.normalize('NFKC').replace(/\s+/g,'').toUpperCase();
+  const codes = new Set((scope?.courseCodes ?? []).map(normalize));
+  const names = new Set((scope?.courseNames ?? []).map(normalize));
+  const known = new Set(scope?.knownIds ?? []);
+  if (!codes.size && !names.size && !known.size) return null;
+  const matches = new Map();
+  for (const course of portal) {
+    if (course.term && course.term !== term) continue;
+    const title = normalize(course.title.replace(/^[^:：]+[:：]/,'').replace(TERM_IN_TEXT,''));
+    const code = course.courseCode;
+    const recognized = code && codes.has(code);
+    if (code && !recognized && scope.rosterComplete) continue;
+    if (!recognized && !names.has(title) && !(known.has(course.courseId) && !scope.rosterComplete)) continue;
+    const key = names.has(title) ? title : code ?? course.courseId;
+    const rank = (course.term === term ? 4 : 0) + (known.has(course.courseId) ? 2 : 0) + (recognized ? 1 : 0);
+    const prior = matches.get(key);
+    if (!prior || rank > prior.rank) matches.set(key,{rank,course});
+    else if (rank === prior.rank) prior.course = null;
+  }
+  const courses = [];
+  let complete = scope.rosterComplete !== false;
+  for (const {course} of matches.values()) {
+    if (course) { courses.push(course); known.delete(course.courseId); }
+    else complete=false;
+  }
+  return {courses,complete:complete && known.size === 0};
+}
+
 async function readAssignmentAgenda(context, scope = null) {
   const stopAt = performance.now() + AGENDA_SCAN_MS;
   const portal = await fetchPage(context, BB_PORTAL_PATH, { stopAt });
@@ -742,21 +733,20 @@ async function readAssignmentAgenda(context, scope = null) {
     };
   }
   const term = (scope && TERM_CODE.test(scope.term ?? '') ? scope.term : null) ?? parsePortalTerm(portal.text);
-  if (!term || !portalCourses.some(course => course.term)) {
-    return {
-      state: 'unavailable',
-      complete: false,
-      items: [],
-      term: null,
-      fault: makeFault('parse', 'bb_term_unrecognized')
-    };
+  const roster = term && matchRoster(portalCourses,term,scope);
+  const hasTerms = portalCourses.some(course => course.term);
+  if (!term || (!roster && !hasTerms)) {
+    return { state:'unavailable', complete:false, items:[], term:null,
+      fault:makeFault('parse',hasTerms ? 'bb_current_term_unknown' : 'bb_term_unrecognized') };
   }
-  const courses = portalCourses.filter(course => course.term === term);
-  if (!courses.length) return { state: 'empty', complete: true, items: [], term };
+  const courses = roster ? roster.courses : portalCourses.filter(course => course.term === term);
+  if (!courses.length && roster) return {state:'unavailable',complete:false,items:[],term,
+    fault:makeFault('parse','bb_roster_unmatched')};
+  if (!courses.length) return { state:'empty', complete:scope?.rosterComplete !== false, items:[], undated:[], term };
 
   const listings = await mapLimited(courses, 4, course =>
     listAssignmentsInternal(context, course.courseId, 15, 50, false, stopAt));
-  let complete = true;
+  let complete = roster ? roster.complete : scope?.rosterComplete !== false;
   let listed = false;
   const candidates = [];
   for (const [i, listing] of listings.entries()) {
@@ -799,7 +789,7 @@ async function readAssignmentAgenda(context, scope = null) {
     }
   });
 
-  const items = [];
+  const items = [], undated = [];
   for (const outcome of checked) {
     if (outcome.status === 'rejected') {
       if (outcome.reason?.code === 'authentication_required') throw outcome.reason;
@@ -808,10 +798,13 @@ async function readAssignmentAgenda(context, scope = null) {
     }
     const entry = outcome.value;
     if (entry.timedOut || entry.status === 'unknown') complete = false;
-    if (!entry.dueAt) continue;
     const title = cleanText(entry.assignment.title);
     if (!title) continue;
     const id = `bb_${entry.course.courseId}:${entry.assignment.contentId}`;
+    if (!entry.dueAt) {
+      undated.push({id, title, courseTitle:cleanText(entry.course.title), status:entry.status, submitted:entry.submitted === true});
+      continue;
+    }
     const submittedAt = entry.submittedAt ? cleanText(entry.submittedAt, 200) : null;
     const submittedAtMs = submittedEpoch(entry.submittedAt);
     items.push({
@@ -829,11 +822,11 @@ async function readAssignmentAgenda(context, scope = null) {
     });
   }
   items.sort((a, b) => a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id));
-  const state = items.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable';
+  const state = items.length || undated.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable';
   return {
     state,
     complete,
-    items,
+    items, undated,
     term,
     ...(state === 'unavailable' ? { fault: makeFault('upstream', 'bb_agenda_unavailable') } : {})
   };
@@ -858,7 +851,7 @@ function formContract(html, assignment) {
     '提交表单不是 multipart/form-data。');
   for (const [key, expected] of [['course_id', assignment.courseId], ['content_id', assignment.contentId]]) {
     const values = formValues($, form, key);
-    requireValue(values.length === 1 && values[0] === expected, '提交表单目标与准备记录不一致。');
+    requireValue(values.length === 1 && values[0] === expected, '提交表单目标与所选作业不一致。');
   }
   requireValue(formValues($, form, 'attempt_id').length === 1
     && formValues($, form, 'attempt_id')[0] === '', '发现已有作答尝试，不能自动续写。');
@@ -880,39 +873,11 @@ function formContract(html, assignment) {
   return target.href;
 }
 
-function validateDownload(rawUrl, assignment, attemptId) {
-  const url = safeUrl(rawUrl);
-  requireValue(url.pathname === DOWNLOAD_PATH, '附件地址不是已验证的下载路径。');
-  const allowed = new Set(['course_id', 'attempt_id', 'file_id', 'fileName']);
-  for (const key of new Set(url.searchParams.keys())) {
-    requireValue(allowed.has(key), '附件地址包含未验证的查询参数。');
-  }
-  requireValue(oneQuery(url, 'course_id') === assignment.courseId, '附件不属于目标课程。');
-  for (const field of ['attempt_id', 'file_id']) {
-    const value = oneQuery(url, field);
-    requireValue(Boolean(value) && /^_\d+_\d+$/.test(value), '附件地址缺少已验证的尝试或文件标识。');
-  }
-  if (attemptId) requireValue(oneQuery(url, 'attempt_id') === attemptId, '附件不属于当前尝试。');
-  return { url: url.href, attemptId: oneQuery(url, 'attempt_id') };
-}
-
 function parseSnapshot(html, assignment) {
-  const review = parseReview(html, { includeAttachmentNames: true });
+  const review = parseReview(html, { assignment });
   if (review.pageKind === 'submission_history') {
     requireValue(!review.continueControlPresent, '发现继续作答/草稿入口，当前工具不自动续写。');
     const $ = load(html);
-    const files = [];
-    const attempts = new Set();
-    $('#currentAttempt_submissionList li').each((_, row) => {
-      const name = $(row).find('a.attachment').first();
-      const link = $(row).find('a.dwnldBtn[href]').first();
-      requireValue(name.length && link.length, '历史尝试缺少可核验的附件记录，已停止。');
-      const download = validateDownload($(link).attr('href'), assignment);
-      attempts.add(download.attemptId);
-      files.push({ filename: cleanText(name.text(), 300), url: download.url });
-    });
-    requireValue(files.length > 0 && attempts.size === 1,
-      '历史尝试缺少唯一可核验的附件记录，已停止。');
     const button = $('input[value="开始新的"], input[value="Start New"]').first();
     let newUrl = null;
     if (button.length) {
@@ -923,37 +888,12 @@ function parseSnapshot(html, assignment) {
         && oneQuery(parsed, 'action') === 'newAttempt'
         && oneQuery(parsed, 'course_id') === assignment.courseId
         && oneQuery(parsed, 'content_id') === assignment.contentId,
-      '重新提交入口目标与准备记录不一致。');
+      '重新提交入口与所选作业不一致。');
       newUrl = parsed.href;
     }
-    const dueText = review.dueText.join(' ');
-    return {
-      kind: 'history',
-      attemptId: [...attempts][0],
-      files,
-      newUrl,
-      dueText,
-      dueAt: deadline(dueText),
-      attemptTimeText: review.attemptTimeText,
-      late: review.lateLabelPresent
-    };
+    return { kind:'history', newUrl, dueAt:review.dueAt };
   }
-  formContract(html, assignment);
-  const $ = load(html);
-  const panel = $('#contentPanel');
-  const text = cleanText((panel.length ? panel : $.root()).text(), 100_000);
-  const match = /截止日期\s*(.{0,90})/.exec(text);
-  const dueText = match ? match[1].split('满分')[0].trim() : '';
-  return {
-    kind: 'new_form',
-    attemptId: null,
-    files: [],
-    newUrl: null,
-    dueText,
-    dueAt: deadline(dueText),
-    attemptTimeText: null,
-    late: false
-  };
+  return { kind:'new_form', dueAt:review.dueAt };
 }
 
 function fileRecord(filename, data) {
@@ -982,42 +922,6 @@ function validateLocalMaterials(files) {
   });
 }
 
-async function downloadAttachment(context, rawUrl, assignment, attemptId) {
-  const target = validateDownload(rawUrl, assignment, attemptId);
-  const request = requestContext(context);
-  let response;
-  try {
-    response = await request.get(target.url, {
-      maxRedirects: 0,
-      failOnStatusCode: false,
-      timeout: REQUEST_TIMEOUT_MS
-    });
-  } catch {
-    throw new BbError('作业附件下载失败，不跟随未知跳转。', 'upstream_error');
-  }
-  requireValue(statusOf(response) === 200, '作业附件下载失败，不跟随未知跳转。', 'upstream_error');
-  requireValue(!/text\/html/i.test(header(response, 'content-type')), '附件返回了网页，已停止。', 'upstream_error');
-  let body;
-  try {
-    body = await response.body();
-  } catch {
-    throw new BbError('作业附件读取失败。', 'upstream_error');
-  }
-  requireValue(Buffer.isBuffer(body) && body.length > 0 && body.length <= MAX_FILE_BYTES,
-    '附件超出本机 50MiB 限制或为空。', 'upstream_error');
-  return body;
-}
-
-function baseline(snapshot) {
-  return {
-    kind: snapshot.kind,
-    attemptId: snapshot.attemptId,
-    files: snapshot.files,
-    dueText: snapshot.dueText,
-    dueAt: snapshot.dueAt
-  };
-}
-
 function decodeEntities(value) {
   return String(value)
     .replace(/&nbsp;/gi, ' ')
@@ -1043,9 +947,9 @@ async function checkMultipart(body, contentType, plan) {
   requireValue(parsed, '提交请求不是预期的附件表单。', 'unexpected_form');
   const field = (name) => parsed.getAll(name);
   requireValue(field('course_id').length === 1 && field('course_id')[0] === plan.assignment.courseId,
-    '提交请求课程与准备记录不一致。', 'unexpected_form');
+    '提交请求课程不一致。', 'unexpected_form');
   requireValue(field('content_id').length === 1 && field('content_id')[0] === plan.assignment.contentId,
-    '提交请求作业与准备记录不一致。', 'unexpected_form');
+    '提交请求作业不一致。', 'unexpected_form');
   requireValue(field('dispatch').length === 1 && field('dispatch')[0] === 'submit',
     '提交请求不是最终提交操作。', 'unexpected_form');
   requireValue(field('attempt_id').length === 1 && field('attempt_id')[0] === '',
@@ -1062,16 +966,16 @@ async function checkMultipart(body, contentType, plan) {
     requireValue(!(key.toLowerCase().includes('group') && value),
       '小组作业不支持。', 'unsupported_assignment');
   }
-  requireValue(attachments.length === plan.files.length,'待传附件数量与准备记录不一致。','unexpected_form');
+  requireValue(attachments.length === plan.files.length,'上传的附件数量不一致。','unexpected_form');
   for (const [index, { key, file }] of attachments.entries()) {
     const expected = plan.files[index];
     requireValue(key === `newFile_LocalFile${index}` && file.name === expected.filename && file.size === expected.sizeBytes
-      && sha256(Buffer.from(await file.arrayBuffer())) === expected.sha256, '待传附件与准备记录不一致。', 'unexpected_form');
+      && sha256(Buffer.from(await file.arrayBuffer())) === expected.sha256, '上传的附件与所选文件不一致。', 'unexpected_form');
   }
   requireValue(!stripHtml(field('studentSubmission.text').join(' ')),
     '出现未授权的正文内容。', 'unexpected_form');
   const comment = stripHtml(field('student_commentstext').join(' '));
-  requireValue(comment === stripHtml(plan.comment), '实际附言与准备记录不一致。', 'unexpected_form');
+  requireValue(comment === stripHtml(plan.comment), '上传的附言与输入内容不一致。', 'unexpected_form');
 }
 
 function staticRequestAllowed(url, method) {
@@ -1097,13 +1001,13 @@ function makeRouteRequest(request) {
   };
 }
 
-async function sendForm(context, plan, current, html, target, advance, files, signal) {
-  requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
+async function sendForm(context, plan, current, signal, onPost) {
+  const {html, target} = current;
+  requireValue(!signal?.aborted, '操作已取消，没有提交。', 'cancelled');
   let formHtml = html;
   let pageTarget = target;
   if (current.kind === 'history') {
     requireValue(current.newUrl, '作业没有提供重新提交入口。', 'unsupported_assignment');
-    await advance('new_attempt_requested');
     pageTarget = current.newUrl;
     const response = await fetchPage(context, pageTarget);
     formHtml = response.text;
@@ -1135,9 +1039,8 @@ async function sendForm(context, plan, current, html, target, advance, files, si
           route.request().headers?.()?.['content-type'] ?? '',
           plan
         );
-        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
-        await advance('submit_requested');
-        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
+        requireValue(!signal?.aborted, '操作已取消，没有提交。', 'cancelled');
+        onPost();
         state.posted = true;
         await route.fallback();
         return;
@@ -1161,7 +1064,7 @@ async function sendForm(context, plan, current, html, target, advance, files, si
       null,
       { timeout: 15_000 }
     );
-    await page.locator('#newFile_chooseLocalFile').setInputFiles(files.map((file) => ({
+    await page.locator('#newFile_chooseLocalFile').setInputFiles(plan.files.map((file) => ({
       name: file.filename,
       mimeType: 'application/octet-stream',
       buffer: file.data
@@ -1175,24 +1078,7 @@ async function sendForm(context, plan, current, html, target, advance, files, si
       const field = document.getElementById('student_commentstext');
       if (field) field.value = value;
     }, commentHtml);
-    const actual = await page.evaluate(async () => {
-      const rows = globalThis.newFile_FilePickerObject.getPickedFiles(
-        document.getElementById('uploadAssignmentFormId')
-      );
-      return Promise.all(rows.map(async (row) => {
-        const buffer = await row.file.arrayBuffer();
-        const hash = await crypto.subtle.digest('SHA-256', buffer);
-        return {
-          filename: row.file.name,
-          sizeBytes: buffer.byteLength,
-          sha256: Array.from(new Uint8Array(hash)).map((value) => value.toString(16).padStart(2, '0')).join('')
-        };
-      }));
-    });
-    const expected = plan.files.map(({ filename, sizeBytes, sha256: hash }) => ({ filename, sizeBytes, sha256: hash }));
-    requireValue(canonicalJson(actual) === canonicalJson(expected) && !state.dialog,
-      '浏览器所选材料与准备记录不一致，或出现未适配提示。', 'materials_changed');
-    await advance('materials_verified');
+    requireValue(!state.dialog, '上传页面出现未适配提示，未提交。');
     state.armed = true;
     const settled = page.waitForResponse(
       (response) => response.url() === postTarget && response.request().method() === 'POST',
@@ -1203,262 +1089,16 @@ async function sendForm(context, plan, current, html, target, advance, files, si
     if(error) throw error;
     requireValue(state.posted, '未观察到最终提交请求；结果不明，请只读核实。', 'uncertain');
     requireValue(response, '提交请求已发出但未收到响应；结果不明，请只读核实。', 'uncertain');
-    return { httpStatus: statusOf(response), postRequested: state.posted };
+    return { httpStatus: statusOf(response) };
   } finally {
     page.off?.('dialog', dismiss);
     try { await page.close(); } catch { /* page may already be closed */ }
   }
 }
 
-async function verifyFiles(context, plan, current) {
-  requireValue(current.kind === 'history' && current.attemptId
-    && current.attemptId !== plan.baseline.attemptId,
-  '未出现可区分于准备时的新尝试，结果待核实。', 'uncertain');
-  const expected = plan.files.map(({ filename, sizeBytes, sha256: hash }) => ({ filename, sizeBytes, sha256: hash }));
-  requireValue(current.files.length === expected.length, '新记录附件数量不匹配，结果待核实。', 'uncertain');
-  const actual = [];
-  for (const file of current.files) {
-    const data = await downloadAttachment(context, file.url, plan.assignment, current.attemptId);
-    actual.push({ filename: file.filename, sizeBytes: data.length, sha256: sha256(data) });
-  }
-  const byName = (left, right) => left.filename.localeCompare(right.filename);
-  requireValue(canonicalJson(actual.slice().sort(byName)) === canonicalJson(expected.slice().sort(byName)),
-    '新记录附件与准备材料不一致，结果待核实。', 'uncertain');
-  return {
-    verified: true,
-    newAttemptId: current.attemptId,
-    submittedAtText: current.attemptTimeText,
-    lateLabelPresent: current.late,
-    filesMatch: true,
-    attachmentCount: actual.length
-  };
-}
-
-function publicFiles(plan) {
-  return plan.files.map(({ filename, sizeBytes, sha256: hash }) => ({ filename, sizeBytes, sha256: hash }));
-}
-
-function statusFor(job, durable, ownerBound = false) {
-  const plan = job.plan;
-  const dueMs = plan.baseline.dueAt ? Date.parse(plan.baseline.dueAt) : NaN;
-  const deadlineKnown = Number.isFinite(dueMs);
-  const lateNow = deadlineKnown ? Date.now() > dueMs : null;
-  const canExecute = ownerBound && job.state === 'ready' && (!lateNow || plan.allowLate);
-  const nextAction = job.state === 'ready'
-    ? 'review_materials_and_authorization'
-    : job.state === 'executing' || job.state === 'uncertain'
-      ? 'read_only_verify_or_manual_review'
-      : 'done';
-  return {
-    preparationId: job.id,
-    contentSha256: plan.sha256,
-    state: job.state,
-    phase: job.phase,
-    assignment: {
-      courseId: plan.assignment.courseId,
-      contentId: plan.assignment.contentId,
-      title: plan.assignment.title
-    },
-    files: publicFiles(plan),
-    comment: plan.comment,
-    resubmit: plan.resubmit,
-    dueText: plan.baseline.dueText,
-    lateNow,
-    allowLate: plan.allowLate,
-    deadlineKnown,
-    result: job.result ?? null,
-    canExecute,
-    nextAction,
-    durable: durable === true,
-    ...(job.state === 'uncertain' ? { fault: makeFault('uncertain', 'bb_receipt_uncertain') } : {}),
-    ownerBound: ownerBound === true,
-    note: ownerBound
-      ? 'ready 只表示材料已冻结；最终操作需用户在宿主界面明确确认。提交只允许准备时的同一进程会话；重新启动或更换会话后不能执行旧记录。结果不明时只读核实，不能另建记录重试。'
-      : '本进程未绑定准备时的会话；这里只显示本机历史记录，不能执行、重新提交或联网核实。'
-  };
-}
-
-function createStore(dataDir) {
-  const durable = typeof dataDir === 'string' && dataDir.length > 0;
-  if (durable) mkdirSync(dataDir, { recursive: true });
-  const indexPath = durable ? join(dataDir, 'bb-submissions.json') : null;
-  const filesRoot = durable ? join(dataDir, 'bb-files') : null;
-  const lockPath = durable ? join(dataDir, 'bb-ledger-lock.sqlite') : null;
-  let state = { version: 1, jobs: [] };
-  const memoryFiles = new Map();
-
-  function reload() {
-    if (!durable) return;
-    try {
-      const parsed = JSON.parse(readFileSync(indexPath, 'utf8'));
-      if (parsed?.version !== 1 || !Array.isArray(parsed.jobs)) throw new Error('Invalid BB journal');
-      for (const job of parsed.jobs) {
-        // Older versions marked an aborted first submission as uncertain even
-        // though the final POST was never authorized. Keep the original result.
-        if (job.state === 'uncertain' && stoppedBeforeWrite(job)) {
-          job.state = 'stopped_before_write';
-        }
-      }
-      state = parsed;
-    } catch (error) {
-      if (error.code === 'ENOENT') {
-        state = { version: 1, jobs: [] };
-        return;
-      }
-      throw new BbError('本机提交记录不可读，已停止；请勿重复提交。', 'state_unavailable');
-    }
-  }
-
-  function change(callback) {
-    if (!durable) return callback();
-    // Hold SQLite's process-shared write lock while reloading and atomically
-    // replacing the existing JSON journal. Closing releases the lock.
-    const lock = new DatabaseSync(lockPath);
-    try {
-      try { lock.exec('PRAGMA busy_timeout = 250; BEGIN IMMEDIATE'); }
-      catch (error) {
-        if (error.errcode === 5) throw new BbError('另一实例正在更新 BB 提交记录，请先查状态。', 'locked');
-        throw error;
-      }
-      reload();
-      return callback();
-    } finally { lock.close(); }
-  }
-
-  const save = () => {
-    if (!durable) return;
-    mkdirSync(dataDir, { recursive: true });
-    const temporary = `${indexPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-    writeFileSync(temporary, JSON.stringify(state), { mode: 0o600, flag:'wx', flush:true });
-    renameSync(temporary, indexPath);
-  };
-
-  const find = (id) => state.jobs.find((job) => job.id === id) ?? null;
-
-  return {
-    durable,
-    async get(id) {
-      requireValue(typeof id === 'string' && /^[0-9a-f]{32}$/.test(id), '准备记录 ID 无效。');
-      reload();
-      const job = find(id);
-      requireValue(job, '准备记录不存在或不属于当前会话。', 'not_found');
-      return durable ? job : structuredClone(job);
-    },
-    async create(plan, buffers, ownedHere) {
-      return change(() => {
-        const duplicate = state.jobs.find((job) => job.plan.sha256 === plan.sha256
-          && job.state !== 'stopped_before_write' && ownedHere(job.id));
-        if (duplicate) return duplicate.id;
-        const id = randomBytes(16).toString('hex');
-        if (durable) {
-          const directory = join(filesRoot, id);
-          mkdirSync(directory, { recursive: true });
-          buffers.forEach((file, index) => {
-            writeFileSync(join(directory, `${index}.bin`), file.data, { mode: 0o600 });
-          });
-        } else {
-          memoryFiles.set(id, buffers.map((file) => Buffer.from(file.data)));
-        }
-        state.jobs.push({
-          id,
-          state: 'ready',
-          phase: 'prepared',
-          target: `${plan.assignment.courseId}:${plan.assignment.contentId}`,
-          plan,
-          createdAt: new Date().toISOString(),
-          result: null
-        });
-        save();
-        return id;
-      });
-    },
-    reserve(id, expectedSha256) {
-      return change(() => {
-        const job = find(id);
-        requireValue(job, '准备记录不存在或不属于当前会话。', 'not_found');
-        requireValue(job.plan.sha256 === expectedSha256, '材料摘要不匹配，请使用准备结果中的摘要。');
-        if (job.state !== 'ready') return null;
-        const now = Date.now();
-        for (const other of state.jobs) {
-          if (other.target !== job.target) continue;
-          requireValue(!(other.approval?.expiresAt > now),
-            '该作业已有一个待确认请求；本次未提交。', 'approval_pending');
-          requireValue(other.state !== 'executing', '该作业已有提交正在发送或核对；本次未提交。', 'locked');
-          requireValue(other.state !== 'uncertain', '该作业已有结果待核实的提交；请查原记录，本次未提交。', 'locked');
-          requireValue(!(other.state === 'verified' && other.finishedAt >= job.plan.preparedAt
-            && other.plan.baseline.kind === job.plan.baseline.kind
-            && other.plan.baseline.attemptId === job.plan.baseline.attemptId),
-          '草稿准备后已有同一作答起点的提交通过核验；本次未提交。', 'already_verified');
-        }
-        const token = randomBytes(16).toString('hex');
-        job.approval = { token, expiresAt: now + APPROVAL_LEASE_MS };
-        save();
-        return token;
-      });
-    },
-    claim(id, token) {
-      return change(() => {
-        const job = find(id);
-        requireValue(job?.state === 'ready' && job.approval?.token === token && job.approval.expiresAt > Date.now(),
-          '确认已失效，没有提交。', 'confirmation_expired');
-        delete job.approval;
-        job.state = 'executing';
-        job.phase = 'preflight';
-        save();
-      });
-    },
-    release(id, token) {
-      change(() => {
-        const job = find(id);
-        if (job.approval?.token !== token) return;
-        delete job.approval;
-        save();
-      });
-    },
-    async advance(id, phase) {
-      return change(() => {
-        const job = find(id);
-        requireValue(job && job.state === 'executing', '提交执行状态发生变化，已停止。', 'uncertain');
-        requireValue(job.phase !== 'submit_requested', '最终提交已经请求，禁止重复发送。', 'uncertain');
-        const current = PHASE_RANK.get(job.phase);
-        const next = PHASE_RANK.get(phase);
-        requireValue(Number.isInteger(next) && next > current, '提交阶段不能倒退或重复。', 'uncertain');
-        job.phase = phase;
-        save();
-      });
-    },
-    async finish(id, next, result, { expected = 'executing' } = {}) {
-      return change(() => {
-        const job = find(id);
-        if (!job || job.state !== expected) return;
-        job.state = next;
-        job.result = result;
-        job.finishedAt = new Date().toISOString();
-        save();
-      });
-    },
-    readFiles(job) {
-      const id = job.id;
-      if (durable) {
-        const directory = join(filesRoot, id);
-        return job.plan.files.map((file, index) => ({
-          ...file,
-          data: readFileSync(join(directory, `${index}.bin`))
-        }));
-      }
-      const files = memoryFiles.get(id);
-      requireValue(files, '准备材料不存在，请重新准备。', 'state_unavailable');
-      return job.plan.files.map((file, index) => ({ ...file, data: files[index] }));
-    }
-  };
-}
-
-export function createBb({ withSchoolContext, dataDir } = {}) {
-  if (typeof withSchoolContext !== 'function') {
-    throw new TypeError('withSchoolContext must be a function');
-  }
-  const store = createStore(dataDir);
-  const owners = new Map();
+export function createBb({ withSchoolContext } = {}) {
+  if (typeof withSchoolContext !== 'function') throw new TypeError('withSchoolContext must be a function');
+  const sending = new Set();
 
   const run = async (callback, recover = false) => {
     let result;
@@ -1498,6 +1138,7 @@ export function createBb({ withSchoolContext, dataDir } = {}) {
           && scope.courseCodes.length <= 100
           && scope.courseCodes.every((code) => typeof code === 'string' && code.length <= 64)),
         'BB 课程代码无效。');
+        requireValue(scope.courseNames == null || (Array.isArray(scope.courseNames) && scope.courseNames.every(v=>typeof v === 'string')), '教务课程名称无效。');
       }
       return run((context) => readAssignmentAgenda(context, scope), true);
     },
@@ -1550,170 +1191,38 @@ export function createBb({ withSchoolContext, dataDir } = {}) {
       }, true);
     },
 
-    async prepareSubmission({
-      courseId, contentId, files = null, comment = '',
-      reusePreviousFiles = false, resubmit = false, allowLate = false
-    } = {}) {
-      requireValue(typeof courseId === 'string' && ID.test(courseId), '请使用有效的 BB 课程 ID。');
-      requireValue(typeof contentId === 'string' && ID.test(contentId), '请使用有效的 BB 作业 ID。');
-      requireValue(typeof comment === 'string' && comment.length <= MAX_COMMENT_CHARS,
-        '附言最多 10000 字符。');
-      requireValue(files === null || Array.isArray(files), 'files 应为本人选择的附件列表。');
-      requireValue(typeof reusePreviousFiles === 'boolean' && typeof resubmit === 'boolean'
-        && typeof allowLate === 'boolean', '提交选项必须为布尔值。');
-      requireValue(Boolean(files && files.length) !== reusePreviousFiles,
-        '指定本地文件与复用原附件必须二选一。');
-      requireValue(!reusePreviousFiles || resubmit, '复用原附件需要已有提交。');
-
-      return run(async (context) => {
-        const assignment = await locate(context, courseId, contentId);
-        const current = await readSnapshot(context, assignment);
-        requireValue((current.kind === 'history') === resubmit,
-          '已有提交请明确选择 resubmit；首次提交不能使用重交模式。', 'state_mismatch');
-        requireValue(!resubmit || current.newUrl, '作业没有提供重新提交入口。', 'unsupported_assignment');
-        let materials;
-        if (reusePreviousFiles) {
-          requireValue(current.files.length > 0, '历史尝试没有可复用的附件。', 'not_found');
-          materials = [];
-          for (const file of current.files) {
-            const data = await downloadAttachment(context, file.url, assignment, current.attemptId);
-            materials.push({ ...fileRecord(file.filename, data), data });
-          }
-          requireValue(new Set(materials.map((file) => file.filename.toLowerCase())).size === materials.length,
-            '附件重名，已停止。');
-        } else {
-          materials = validateLocalMaterials(files);
-        }
-        const plan = {
-          version: 1,
-          assignment,
-          baseline: baseline(current),
-          files: materials.map(({ filename, sizeBytes, sha256: hash }) => ({ filename, sizeBytes, sha256: hash })),
-          comment,
-          resubmit,
-          allowLate
-        };
-        plan.sha256 = digest(plan);
-        plan.preparedAt = new Date().toISOString();
-        const id = await store.create(plan, materials, (id) => owners.get(id) === context);
-        owners.set(id, context);
-        const job = await store.get(id);
-        return statusFor(job, store.durable, true);
-      }, true);
-    },
-
-    async submitAssignment({ preparationId, expectedSha256 } = {}, approve, signal) {
-      requireValue(typeof approve === 'function',
-        '提交需要用户在宿主界面明确确认后才能执行。', 'confirmation_required');
-      requireValue(typeof preparationId === 'string' && /^[0-9a-f]{32}$/.test(preparationId),
-        '准备记录 ID 无效。');
-      requireValue(typeof expectedSha256 === 'string' && /^[0-9a-f]{64}$/.test(expectedSha256),
-        '材料摘要格式无效。');
-      const job = await store.get(preparationId);
-      requireValue(job.plan.sha256 === expectedSha256,
-        '材料摘要不匹配，请使用准备结果中的摘要。');
-      if (job.state !== 'ready') return statusFor(job, store.durable, owners.has(preparationId));
-      const requireOwner = (context) => {
-        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
-        requireValue(owners.get(preparationId) === context,
-          '准备记录不属于当前已授权的 BB 会话；请在本会话重新准备，旧记录不能执行。', 'owner_mismatch');
-      };
-      const token = await run((context) => {
-        requireOwner(context);
-        return store.reserve(preparationId, expectedSha256);
-      });
-      if (token === null) return statusFor(await store.get(preparationId), store.durable, owners.has(preparationId));
-      let claimed = false;
+    async submitAssignment({courseId,contentId,files,comment='',resubmit=false,allowLate=false}, signal) {
+      boundedText(comment,MAX_COMMENT_CHARS,'附言');
+      requireValue(typeof resubmit === 'boolean' && typeof allowLate === 'boolean','提交选项必须为布尔值。');
+      const key = courseId + ':' + contentId;
+      requireValue(!sending.has(key),'该作业正在提交。');
+      sending.add(key);
       try {
-        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
-        requireValue(await approve() === true, '没有取得明确确认，没有提交。', 'confirmation_required');
-        const { assignment, current } = await run(async (context) => {
-          // Authentication may be retried here, before any submission attempt is started.
-          requireOwner(context);
-          const canonical = { ...job.plan };
-          delete canonical.sha256;
-          delete canonical.preparedAt;
-          requireValue(digest(canonical) === expectedSha256, '准备记录内容校验失败。', 'invalid_input');
-          const assignment = await locate(context, job.plan.assignment.courseId, job.plan.assignment.contentId);
-          requireValue(canonicalJson(assignment) === canonicalJson(job.plan.assignment),
-            '作业要求或入口已改变，请重新准备。', 'state_changed');
-          return { assignment, current: await readSnapshot(context, assignment) };
-        }, true);
-        await run(async (context) => {
-          requireOwner(context);
-          store.claim(preparationId, token);
-          claimed = true;
-          const preparedAt = Date.parse(job.plan.preparedAt);
-          requireValue(Number.isFinite(preparedAt) && Date.now() - preparedAt < MAX_PREPARATION_MS,
-            '准备记录已超过 24 小时，请重新准备。', 'expired');
-          const stored = store.readFiles(job);
-          const storedByName = new Map(stored.map((file) => [file.filename, file]));
-          for (const file of job.plan.files) {
-            const data = storedByName.get(file.filename)?.data;
-            requireValue(Buffer.isBuffer(data) && data.length === file.sizeBytes && sha256(data) === file.sha256,
-              '准备材料已损坏或发生变化，请重新准备。', 'state_changed');
-          }
-
-          requireValue(canonicalJson(baseline(current)) === canonicalJson(job.plan.baseline),
-            '已有提交或截止条件发生变化，请重新准备。', 'state_changed');
-          requireValue(job.plan.allowLate || !current.dueAt || Date.now() <= Date.parse(current.dueAt),
-            '作业已逾期，需要在用户知情下重新准备并允许迟交。', 'late');
-
-          await sendForm(
-            context,
-            job.plan,
-            current,
-            current.html,
-            current.target,
-            (phase) => store.advance(preparationId, phase),
-            stored,
-            signal
-          );
-
-          const after = await readSnapshot(context, assignment);
-          const receipt = await verifyFiles(context, job.plan, after);
-          await store.finish(preparationId, 'verified', receipt);
-        });
-      } catch (error) {
-        if (!claimed) throw error;
-        const latest = await store.get(preparationId);
-        const state = stoppedBeforeWrite(latest) ? 'stopped_before_write' : 'uncertain';
-        const message = error instanceof BbError
-          ? error.message
-          : '浏览器或网络操作未完成；已停止，不自动重复写入。';
-        await store.finish(preparationId, state, { verified: false, message }, { expected: 'executing' });
-      } finally {
-        if (!claimed) store.release(preparationId, token);
-      }
-      return statusFor(await store.get(preparationId), store.durable, owners.has(preparationId));
-    },
-
-    async submissionStatus({ preparationId, verify = false } = {}) {
-      requireValue(typeof preparationId === 'string' && /^[0-9a-f]{32}$/.test(preparationId),
-        '准备记录 ID 无效。');
-      requireValue(typeof verify === 'boolean', 'verify 必须为布尔值。');
-      let job = await store.get(preparationId);
-      let verificationSkipped = null;
-      if (verify && job.state === 'uncertain' && job.phase === 'submit_requested') {
+        const materials = validateLocalMaterials(files);
+        const {owner,assignment,current} = await run(async context => {
+          const assignment = await locate(context,courseId,contentId);
+          return {owner:context, assignment, current:await readSnapshot(context,assignment)};
+        },true);
+        const target = {courseId,contentId,title:assignment.title,reviewUrl:current.target};
+        requireValue((current.kind === 'history') === resubmit,
+          '已有提交请指定重交；首次提交不能使用重交模式。','state_mismatch');
+        requireValue(allowLate || !current.dueAt || Date.now() <= Date.parse(current.dueAt),
+          '已过截止时间，迟交请指定 allowLate。','late');
+        let posted = false;
         try {
-          const result = await run(async (context) => {
-            if (owners.get(preparationId) !== context) return { __ownerMismatch: true };
-            const assignment = await locate(context, job.plan.assignment.courseId, job.plan.assignment.contentId);
-            const current = await readSnapshot(context, assignment);
-            return verifyFiles(context, job.plan, current);
-          }, true);
-          if (result && result.__ownerMismatch === true) {
-            verificationSkipped = 'owner_mismatch';
-          } else {
-            await store.finish(preparationId, 'verified', result, { expected: 'uncertain' });
-            job = await store.get(preparationId);
+          const response = await run(context => {
+            requireValue(context === owner,'账号会话已变化，未提交。');
+            return sendForm(context,{assignment,files:materials,comment},current,signal,()=>{ posted=true; });
+          });
+          if (response.httpStatus >= 200 && response.httpStatus < 300) {
+            return {state:'submitted',assignment:target,message:'已向 Blackboard 提交。'};
           }
-        } catch {
-          // A verification failure is never a reason to repeat the write.
+        } catch (error) {
+          if (!posted) return {state:'stopped_before_write',assignment:target,
+            message:error instanceof BbError ? error.message : '上传未完成，未发送提交请求。'};
         }
-      }
-      const status = statusFor(job, store.durable, owners.has(preparationId));
-      return verificationSkipped ? { ...status, verificationSkipped } : status;
+        return {state:'uncertain',assignment:target,message:'未收到明确的提交结果，请查看 Blackboard 作业页。'};
+      } finally { sending.delete(key); }
     }
   };
 

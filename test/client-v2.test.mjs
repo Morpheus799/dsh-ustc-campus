@@ -134,9 +134,7 @@ test('dist/client.js bundles cleanly with react external only and registers all 
     'mcp__ustc_campus__school_timetable',
     'mcp__ustc_campus__school_exams',
     'mcp__ustc_campus__campus_shuttle',
-    'mcp__ustc_campus__bb_submit_assignment',
-    'mcp__ustc_campus__bb_submission_status',
-    'campus_submit_bb',
+    'mcp__ustc_campus__campus_agenda',
     'campus_submit_library_booking',
     'campus_submit_hs_library',
     'campus_submit_youth_action'
@@ -244,7 +242,7 @@ test('parseToolCallProps defensively handles preparing, start, MCP content array
 
   const badJson = parseToolCallProps({
     callId: 'c3',
-    toolName: 'campus_submit_bb',
+    toolName: 'campus_submit_library_booking',
     phase: 'result',
     block: { result: '{broken json' }
   });
@@ -358,6 +356,7 @@ async function bundleClientModule(entryRel, extraExport = '') {
   const contents = extraExport ? `${readFileSync(full, 'utf8')}\n${extraExport}` : readFileSync(full, 'utf8');
   const { outputFiles: [out] } = await build({
     stdin: { contents, loader: 'jsx', resolveDir: dirname(full) },
+    loader: { '.png': 'dataurl' },
     write: false,
     bundle: true,
     format: 'cjs',
@@ -508,6 +507,13 @@ test('NotifAiDetailDialog handles cached content, on-demand fetch, and upstreamM
   assert.equal(calls.length, 1);
   assert.ok(runner.textOf(tree).includes('请按时选课。'));
   assert.ok(runner.textOf(tree).includes('已收藏'));
+
+  const cached = { open:true, notice:{ id:'cached', title:'选课通知', contentLoaded:true, upstreamMissing:true }, onClose(){} };
+  runner.mount(NotifAiDetailDialog, cached);
+  await runner.flushEffects();
+  await runner.settle();
+  assert.ok(runner.textOf(runner.render(NotifAiDetailDialog, cached)).includes('请按时选课。'));
+  assert.deepEqual(calls.at(-1).data, {id:'cached'});
 
   // 2. upstreamMissing && !contentLoaded
   calls.length = 0;
@@ -999,31 +1005,19 @@ test('ui primitives (MdSnackbar, MdDialog, MdMenu) & existing views satisfy audi
   // ShuttleToolCard multi-route chronological sort
   const tcCode = await bundleClientModule('src/client/ToolCards.jsx');
   const { ShuttleToolCard } = runBundled(tcCode, runner.react, {
-    localStorage: { getItem: () => null }
+    Date: class extends Date { static now() { return Date.UTC(2026,0,4,1); } }
   });
-  const now = new Date();
-  const laterMin = Math.min(23 * 60 + 50, now.getHours() * 60 + now.getMinutes() + 40);
-  const earlierMin = Math.min(23 * 60 + 40, now.getHours() * 60 + now.getMinutes() + 10);
-  const fmt = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
-  if (earlierMin < laterMin) {
-    const today = shIsoDate(Date.now());
-    const card = runner.mount(ShuttleToolCard, {
-      phase: 'result',
-      toolName: 'mcp__ustc_campus__campus_shuttle',
-      block: {
-        result: {
-          date: today,
-          fromCampus: '东区',
-          toCampus: '高新园区',
-          routes: [
-            { stops: ['东区', '高新'], departures: [{ time: fmt(laterMin) }] },
-            { stops: ['东区', '中区', '高新'], departures: [{ time: fmt(earlierMin) }] }
-          ]
-        }
-      }
-    });
-    assert.ok(runner.textOf(card).includes(`下一班 ${fmt(earlierMin)}`), 'ShuttleToolCard must sort departures across all routes');
-  }
+  const card = runner.mount(ShuttleToolCard, {
+    phase: 'result', toolName:'mcp__ustc_campus__campus_shuttle',
+    block: {result:{date:'2026-01-04',autoScheduleType:'workday',weekdayRuleDayType:'holiday',dayBadge:'调休班',
+      schedules:{workday:{state:'ok',routes:[
+        {stops:['东区','高新'],departures:[{time:'09:40'}]},
+        {stops:['东区','中区','高新'],departures:[{time:'09:10'}]}
+      ]},holiday:{state:'ok',routes:[{stops:['东区','高新'],departures:[{time:'09:05'}]}]}}
+    }}
+  });
+  assert.match(runner.textOf(card),/下一班 09:10/);
+  assert.match(card.props.subtitle,/调休班/);
 });
 
 test('plugin info opens a dismissible QQ group number panel before the GitHub link', async () => {
@@ -1133,6 +1127,254 @@ test('SchoolAccountDialog and PluginInfoDrawer surface reportable faults', async
   clickDrawerBtn.props.onClick();
   assert.equal(drawerReports[0].tool, 'desktop_updater');
 
+});
+
+// Tool cards nest function components, so a card is only readable after every
+// component element in the tree has been invoked with its props.
+function renderCardTree(runner, Component, props, rerender = false) {
+  const expand = (node) => {
+    if (Array.isArray(node)) return node.map(expand);
+    if (!node || typeof node !== 'object') return node;
+    if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children }));
+    return { ...node, children: expand(node.children) };
+  };
+  return expand((rerender ? runner.render : runner.mount)(Component, props));
+}
+
+const CHECK_ICON_PATH = 'M5 12l5 5L20 7';
+
+async function loadToolCards(runner) {
+  const code = await bundleClientModule('src/client/ToolCards.jsx');
+  return runBundled(code, runner.react, {
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: { addEventListener() {}, removeEventListener() {} }
+  });
+}
+
+test('the agenda card surfaces incomplete sources, paging, and empty or error states', async () => {
+  const runner = createHookRunner();
+  const { PlannerToolCard } = await loadToolCards(runner);
+  const card = (tool, result, args = {}) => ({
+    toolName: `mcp__ustc_campus__${tool}`,
+    phase: 'result',
+    block: { args: JSON.stringify(args), result }
+  });
+  const render = (props, rerender = false) => renderCardTree(runner, PlannerToolCard, props, rerender);
+  const titleOf = (tree) => runner.textOf(runner.find(tree, (n) => n.props?.className === 'uc-tool-title')[0]);
+  const fetchedAt = Date.UTC(2026, 11, 13, 4, 0); // 12-13 12:00 in Asia/Shanghai
+
+  // 1. campus_agenda: incomplete sources, time/status per row, review link, paging and expand.
+  const agendaItems = [{ title: '线性代数作业', kind: 'assignment', source: 'Blackboard', courseTitle: '线性代数', date: '2026-12-15', startTime: '23:59', status: '待提交' }];
+  agendaItems.push(...Array.from({ length: 8 }, (_, i) => ({
+    title: `课程 ${i + 1}`, kind: 'course', source: '教务课表', date: '2026-12-14', startTime: '08:00', endTime: '09:40', location: '一教'
+  })));
+  const agendaProps = card('campus_agenda', {
+    state: 'partial', complete: false, from: '2026-12-14', through: '2026-12-20',
+    message: '课表未完整核对，结果仅供参考。',
+    sources: [
+      { name: '课表', complete: false, fetchedAt },
+      { name: '考试', complete: true, fetchedAt: null }
+    ],
+    items: agendaItems, total: 30, offset: 0, truncated: true, nextOffset: 25,
+    review: { kind: 'local', label: '打开本地日历', url: 'https://ustc-campus.invalid/result?date=2026-12-14' }
+  }, { from: '2026-12-14', through: '2026-12-20' });
+  let tree = render(agendaProps);
+  assert.equal(titleOf(tree), '综合日程');
+  let text = runner.textOf(tree);
+  assert.match(text, /课表未完整核对，结果仅供参考。/);
+  assert.match(text, /课表未完整 · 12-13 12:00/);
+  assert.doesNotMatch(text, /考试未完整/);
+  assert.match(text, /2026-12-14 至 2026-12-20/);
+  assert.match(text, /08:00–09:40 · 一教 · 教务课表/);
+  assert.match(text, /截止 23:59 · Blackboard/);
+  assert.match(text, /待提交/);
+  assert.match(text, /打开本地日历/);
+  assert.match(text, /显示第 1–9 项，共 30 项；其余 21 项未返回，可让 AI 从第 26 项继续查询/);
+  assert.doesNotMatch(text, /课程 7/);
+  runner.find(tree, (n) => n.type === 'button' && runner.textOf(n) === '查看全部 9 项')[0].props.onClick();
+  tree = render(agendaProps, true);
+  assert.match(runner.textOf(tree), /课程 8/);
+  assert.match(runner.textOf(tree), /收起/);
+
+  const secondPage = render(card('campus_agenda', {
+    state: 'ok', complete: true, from: '2026-12-14', through: '2026-12-20',
+    items: agendaItems.slice(0, 2), total: 30, offset: 25, truncated: false, nextOffset: null
+  }));
+  text = runner.textOf(secondPage);
+  assert.match(text, /显示第 26–27 项，共 30 项/);
+  assert.doesNotMatch(text, /未返回/);
+
+  // 2. Unusable states, tool errors and the loading shell.
+  const notConnected = render(card('campus_agenda', { state: 'not_connected', complete: false, message: '请先登录学校账号。' }));
+  text = runner.textOf(notConnected);
+  assert.equal(titleOf(notConnected), '综合日程');
+  assert.match(text, /未登录/);
+  assert.match(text, /请先登录学校账号。/);
+
+  const invalid = render(card('campus_agenda', { state: 'invalid', message: '结束日期须不早于开始日期。' }));
+  text = runner.textOf(invalid);
+  assert.match(text, /参数有误/);
+  assert.match(text, /结束日期须不早于开始日期。/);
+
+  const unavailable = render(card('campus_agenda', { state: 'unavailable', complete: false }));
+  assert.match(runner.textOf(unavailable), /暂时无法查询，请确认已登录学校账号后重试。/);
+
+  const failed = render({
+    toolName: 'mcp__ustc_campus__campus_agenda',
+    phase: 'result',
+    block: { isError: true, content: [{ type: 'text', text: '网络超时' }] }
+  });
+  text = runner.textOf(failed);
+  assert.equal(titleOf(failed), '综合日程');
+  assert.match(text, /异常/);
+  assert.match(text, /网络超时/);
+
+  const loading = render({ toolName: 'mcp__ustc_campus__campus_agenda', phase: 'preparing', block: { args: '{}' } });
+  assert.equal(titleOf(loading), '正在汇总日程…');
+  assert.equal(runner.find(loading, (n) => n.props?.role === 'progressbar').length, 1);
+});
+
+test('library and youth receipts keep their official details, and only a verified write gets a tick', async () => {
+  const runner = createHookRunner();
+  const { ReceiptToolCard } = await loadToolCards(runner);
+  const render = (toolName, result) => renderCardTree(runner, ReceiptToolCard, {
+    toolName: `mcp__ustc_campus__${toolName}`,
+    phase: 'result',
+    block: { result }
+  });
+  const titleOf = (tree) => runner.textOf(runner.find(tree, (n) => n.props?.className === 'uc-tool-title')[0]);
+  const ticks = (tree) => runner.find(tree, (n) => n.props?.d === CHECK_ICON_PATH).length;
+
+  const booked = render('campus_submit_library_booking', {
+    state: 'verified', planId: 'p1', message: '预约已在官方记录中核实成功。',
+    plan: { planId: 'p1', resource: { devName: '东区研讨室 201' }, begin: '2026-12-14 14:00', end: '2026-12-14 16:00' },
+    reservation: { id: 'R-1001' },
+    review: { kind: 'official_portal', label: '打开西区图书馆预约系统', url: 'https://ic.lib.ustc.edu.cn/' }
+  });
+  let text = runner.textOf(booked);
+  assert.equal(titleOf(booked), '西区图书馆预约回执');
+  assert.match(text, /已核验/);
+  assert.match(text, /空间：东区研讨室 201/);
+  assert.match(text, /时段：2026-12-14 14:00 – 2026-12-14 16:00/);
+  assert.match(text, /官方记录编号：R-1001/);
+  assert.match(text, /打开西区图书馆预约系统/);
+  assert.equal(ticks(booked), 1);
+
+  // An unverified write must not be presented as an official record.
+  const enrolled = render('campus_submit_youth_action', {
+    state: 'uncertain', planId: 'y1', message: '报名状态暂未核实，请先查询本人报名记录。',
+    plan: { planId: 'y1', title: '新年音乐会', action: 'enroll', holdStart: '2026-12-18 19:00', enrollmentRatio: '1/20', unit: 'team' }
+  });
+  text = runner.textOf(enrolled);
+  assert.equal(titleOf(enrolled), '第二课堂报名/取消回执');
+  assert.match(text, /待核实/);
+  assert.match(text, /活动：新年音乐会/);
+  assert.match(text, /操作：报名二课/);
+  assert.match(text, /时间：2026-12-18 19:00/);
+  assert.match(text, /队数：1\/20/);
+  assert.equal(ticks(enrolled), 0);
+});
+
+test('BB dialog shows only the linked assignment, submits the chosen files directly, and refreshes the agenda', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/DeepLinkDialogs.jsx', 'export { subscribeAgendaRefresh } from "./api.mjs";');
+  const bbId = '11111111-2222-3333-4444-555555555555';
+  const assignment = {
+    courseId: '_1_1', contentId: '_2_1', title: '实验报告',
+    reviewUrl: 'https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=_1_1&content_id=_2_1&mode=view'
+  };
+  const file = { name: 'lab.pdf', size: 2048 };
+  const form = {
+    fields: [['id',bbId], ['files', file], ['comment', '老师好'], ['resubmit', 'on']],
+    elements: { namedItem: (name) => (name === 'files' ? { files: [file] } : null) }
+  };
+  const jsonCalls = [];
+  const uploads = [];
+  let uploadResult = { state: 'submitted', message: '已提交到 Blackboard。', assignment };
+  class FormDataStub {
+    constructor(source) { this.fields = [...source.fields]; }
+    set(name, value) { this.fields = this.fields.filter(([key]) => key !== name); this.fields.push([name, value]); }
+    get(name) { return this.fields.find(([key]) => key === name)?.[1] ?? null; }
+    getAll(name) { return this.fields.filter(([key]) => key === name).map(([, value]) => value); }
+  }
+  const fetch = async (_url, init) => {
+    if (typeof init.body === 'string') {
+      jsonCalls.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ value: [
+          { id: 'other-request', assignment: { title: '另一份作业' }, busy: false },
+          { id: bbId, assignment, busy: false }
+        ] })
+      };
+    }
+    uploads.push(init.body);
+    return { ok: true, status: 200, json: async () => ({ value: uploadResult }) };
+  };
+  const { BbUploadDialog, subscribeAgendaRefresh } = runBundled(code, runner.react, {
+    fetch,
+    FormData: FormDataStub,
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: { addEventListener() {}, removeEventListener() {} }
+  });
+
+  let refreshes = 0;
+  const unsubscribe = subscribeAgendaRefresh(() => { refreshes += 1; });
+  const openDialog = async (dialogProps) => {
+    runner.mount(BbUploadDialog, dialogProps);
+    await runner.flushEffects();
+    await runner.settle();
+    return runner.render(BbUploadDialog, dialogProps);
+  };
+  const submit = async (tree, dialogProps) => {
+    runner.find(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {}, currentTarget: form });
+    await runner.settle();
+    return runner.render(BbUploadDialog, dialogProps);
+  };
+  const forms = (tree) => runner.find(tree, (n) => n.type === 'form').length;
+  const props = { open: true, bbId, onClose() {}, onReportFault() {} };
+
+  try {
+    let tree = await openDialog(props);
+    let text = runner.textOf(tree);
+    assert.deepEqual(jsonCalls.map((call) => call.op), ['bb-requests']);
+    assert.match(text, /实验报告/);
+    assert.doesNotMatch(text, /另一份作业/);
+    assert.doesNotMatch(text, /冻结|核对|确认/);
+    assert.equal(runner.find(tree, (n) => n.type === 'input' && n.props.name === 'files').length, 1);
+
+    tree = await submit(tree, props);
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].get('id'), bbId);
+    assert.deepEqual(uploads[0].getAll('files'), [file]);
+    assert.equal(uploads[0].get('comment'), '老师好');
+    assert.equal(uploads[0].get('resubmit'), 'on');
+    assert.equal(uploads[0].get('allowLate'), null);
+    text = runner.textOf(tree);
+    assert.match(text, /已提交到 Blackboard。/);
+    assert.equal(forms(tree), 0, 'a submitted request must not offer a second submission');
+    assert.equal(refreshes, 1);
+    assert.deepEqual(jsonCalls.map((call) => call.op), ['bb-requests'], 'the result must not be replaced by a reloaded list');
+
+    uploadResult = { state: 'uncertain', message: '提交状态未核实，请到 Blackboard 查看，不要重复提交。', assignment };
+    tree = await submit(await openDialog(props), props);
+    assert.match(runner.textOf(tree), /不要重复提交/);
+    assert.equal(forms(tree), 0, 'an uncertain submission must not be retried from the dialog');
+    assert.equal(refreshes, 1);
+
+    uploadResult = { state: 'stopped_before_write', message: '提交请求未发出。', assignment };
+    tree = await submit(await openDialog(props), props);
+    assert.match(runner.textOf(tree), /提交请求未发出。/);
+    assert.equal(forms(tree), 1, 'nothing was written, so the files can be chosen again');
+    assert.equal(refreshes, 1);
+
+    tree = await openDialog({ ...props, bbId: 'expired-request' });
+    assert.match(runner.textOf(tree), /此作业请求已过期或不存在。/);
+    assert.equal(forms(tree), 0);
+  } finally {
+    unsubscribe();
+  }
 });
 
 test('desktop diagnosis sends only allowed fault metadata to a fresh conversation', async () => {
