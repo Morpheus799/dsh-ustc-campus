@@ -87,9 +87,26 @@ test('managed installations retain package info but do not expose updater operat
   const info = await post('plugin-info', {});
   assert.equal(info.selfUpdate, false);
   assert.equal(info.name, 'dsh-ustc-campus');
-  for (const op of ['plugin-check-update', 'plugin-apply-update']) {
+  for (const op of ['plugin-set-beta', 'plugin-check-update', 'plugin-apply-update']) {
     assert.match(await post(op, { selfUpdate: true }, 400), /未知的校园操作/);
   }
+});
+
+test('Beta preference survives a desktop restart but stays local to its profile', async t => {
+  const { root } = setup(t);
+  const otherRoot = setup(t).root;
+  const first = host(root);
+  try {
+    await first.post('plugin-set-beta', { enabled: 'false' }, 400);
+    assert.equal((await first.post('plugin-set-beta', { enabled: true })).betaEnabled, true);
+  } finally { await first.close(); }
+  const reopened = host(root);
+  const other = host(otherRoot);
+  t.after(reopened.close);
+  t.after(other.close);
+  assert.equal((await reopened.post('plugin-info', {})).betaEnabled, true);
+  assert.equal((await other.post('plugin-info', {})).betaEnabled, false);
+  assert.equal((await reopened.post('plugin-set-beta', { enabled: false })).betaEnabled, false);
 });
 
 test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across school account invalidation', async t => {

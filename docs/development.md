@@ -12,6 +12,7 @@
 
 - 通用版默认启用独立更新。集成方可在插件初始化时传入 `apply(ctx, { selfUpdate: false })`，保留版本信息但不创建更新器、不注册检查或安装操作。此为插件内部选项，不假设宿主已有对应设置。
 - 发布前将 [CHANGELOG](../CHANGELOG.md) 中的未发布项整理到新版本，按北京时间记录；已发布版本的修复递增补丁号。
+- Beta 版只需在 GitHub 建立 **Pre-release**。例如包版本 `0.6.1-beta.1`、标签 `v0.6.1-beta.1`、附件 `dsh-ustc-campus-0.6.1-beta.1.tgz`，三者保持一致。用 `gh release create` 时加 `--verify-tag --prerelease`，用 `--notes-file` 传入更新日志对应条目，写清测试范围、已知限制和反馈入口。测试中的提交不要放到供用户直接安装的默认分支。
 
 - README 保留功能展示、安装入口和六张图（三行两列）；展示数据用合成样例或先脱敏。
 - 多人协作的认领与署名按 [贡献记录](contributors.md) 执行。

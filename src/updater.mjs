@@ -5,13 +5,23 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { CampusInputError } from './state.mjs';
-import { makeFault } from './faults.mjs';
+import { CampusInputError, makeFault } from './faults.mjs';
 
 export const PLUGIN_NAME = 'dsh-ustc-campus';
 export const REPOSITORY_URL = 'https://github.com/TwinJades/dsh-ustc-campus';
 export const RELEASES_URL = `${REPOSITORY_URL}/releases`;
 const LATEST_URL = `${RELEASES_URL}/latest`;
+/** This repository's own releases API, the only place the Beta channel reads the release list from. */
+const REPO_PATH = REPOSITORY_URL.split('/').slice(-2).join('/');
+const API_URL = `https://api.github.com/repos/${REPO_PATH}/releases?per_page=30`;
+const API_PATH = new RegExp(`^/repos/${REPO_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/releases$`);
+/** Newest releases the Beta channel reads: the API lists them newest first. */
+const MAX_PAGES = 5;
+const MAX_JSON = 1024 * 1024;
+/** The Beta preference, kept beside the plugin's other local state on this machine. */
+const PREF_FILE = 'update-channel.json';
+/** A Beta release is tagged `x.y.z-beta.N` and marked as a prerelease; nothing else is offered. */
+const BETA_TAG = /^v?\d+\.\d+\.\d+-beta\.(?:0|[1-9]\d*)$/;
 const CHECK_TTL = 10 * 60 * 1000;
 const MAX_TGZ = 20 * 1024 * 1024;
 /** Uncompressed archive ceiling; a plugin package is source plus a browser bundle, far below this. */
@@ -79,6 +89,15 @@ export function compareVersions(a, b) {
 }
 const clean = text => String(text).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
 function messageOf(error) { return clean(error?.message ?? error ?? '未知错误'); }
+
+/**
+ * Whether a version names a prerelease. Anything that is not a strict version counts as one, so it is
+ * never offered on the stable channel.
+ */
+function prereleaseOf(value) {
+  const match = typeof value === 'string' ? TAG.exec(value) : null;
+  return !match || match[1].includes('-');
+}
 
 /** Local package facts read once at startup; the running copy is what an update replaces, so they never change. */
 export function readPackageInfo(url = new URL('../package.json', import.meta.url)) {
@@ -316,7 +335,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   const limits = { check: CHECK_TIMEOUT, download: DOWNLOAD_TIMEOUT, prepare: PREPARE_TIMEOUT, ...timeouts };
   const host = () => managerOf(ctx, manager);
   const updatesDir = join(dir, UPDATES_DIR);
-  const state = { check: null, job: readJob() };
+  const state = { check: null, job: readJob(), beta: readPreference() };
   let checking = null, applying = null;
 
   function readJob() {
@@ -338,6 +357,38 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
       } finally { remove(part); }
       return true;
     } catch { return false; }
+  }
+
+  /** The saved Beta preference; anything unreadable or not exactly `true` means the stable channel. */
+  function readPreference() {
+    try { return JSON.parse(readFileSync(join(dir, PREF_FILE), 'utf8'))?.betaEnabled === true; }
+    catch { return false; }
+  }
+  /** Written through a temporary file, so a reader never sees a half-written preference. */
+  function writePreference(betaEnabled) {
+    const file = join(dir, PREF_FILE);
+    try {
+      mkdirSync(dir, { recursive: true });
+      const part = `${file}.${randomUUID()}.part`;
+      try {
+        writeFileSync(part, JSON.stringify({ betaEnabled }), { flag: 'wx', mode: 0o600 });
+        renameSync(part, file);
+      } finally { remove(part); }
+      return true;
+    } catch { return false; }
+  }
+  /**
+   * Turn the Beta channel on or off for this machine. The preference is on disk before it takes effect,
+   * so a failed write changes nothing; a switch drops the check made on the other channel, and one
+   * made while an update is installing is refused so the two cannot cross.
+   */
+  function setBeta(data = {}) {
+    if (data == null || typeof data !== 'object' || Array.isArray(data) || typeof data.enabled !== 'boolean'
+      || Object.keys(data).length !== 1) throw new CampusInputError('Beta 偏好参数无效');
+    if (applying) throw new CampusInputError('已有更新正在进行，请稍候');
+    if (!writePreference(data.enabled)) throw Object.assign(new Error('无法保存 Beta 偏好，设置未更改'), { fault: makeFault('storage', 'storage_error') });
+    if (state.beta !== data.enabled) { state.beta = data.enabled; state.check = null; }
+    return info();
   }
 
   const RETRY_DELAY = 400;
@@ -428,26 +479,101 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   /**
    * Find the latest release from where GitHub's `releases/latest` sends the browser: its `Location`
    * names the tag, so the release page itself is never loaded. A repository without a release is sent
-   * to the release list instead, which is not an error.
+   * to the release list instead, which is not an error. A prerelease behind this address is not a
+   * stable release, so the stable channel offers nothing.
    */
-  async function runCheck() {
+  async function stableTag() {
+    const response = await attempt(() => request(LATEST_URL, { method: 'GET' }, limits.check));
+    const status = response.status;
+    const location = response.headers.get('location');
+    await discard(response);
+    // Any answer that does not name a release of this repository means there is none yet.
+    if (status >= 400 && status !== 404) throw new UpdaterError(`GitHub 返回 ${status}`);
+    const tag = REDIRECTS.has(status) && location ? parseTag(new URL(location, LATEST_URL)) : null;
+    if (tag === null || prereleaseOf(tag) || Number.isNaN(compareVersions(tag, '0.0.0'))) return null;
+    return tag;
+  }
+  /** An address of this repository's releases API, and of no other host, repository or path. */
+  function apiUrl(url) {
+    let parsed;
+    try { parsed = new URL(url); } catch { return null; }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port
+      || parsed.hostname !== 'api.github.com' || !API_PATH.test(parsed.pathname)) return null;
+    return parsed;
+  }
+  /**
+   * The tag of a release this channel may offer, or null: a public release is either a stable
+   * `x.y.z` or a prerelease marked as one and tagged `x.y.z-beta.N`. Drafts, other prerelease
+   * names and tags that are not strict versions are refused.
+   */
+  function offered(release) {
+    if (!release || typeof release !== 'object' || release.draft !== false || typeof release.prerelease !== 'boolean') return null;
+    const tag = typeof release.tag_name === 'string' && release.tag_name.length <= 64 ? release.tag_name : null;
+    if (tag === null || Number.isNaN(compareVersions(tag, '0.0.0'))) return null;
+    if (release.prerelease) return BETA_TAG.test(tag) ? tag : null;
+    return prereleaseOf(tag) ? null : tag;
+  }
+  /** Read a JSON body of bounded size; the request's deadline stays live until the last byte is read. */
+  async function readJson(response) {
+    if (response.status !== 200) { await discard(response); throw new UpdaterError(`GitHub 返回 ${response.status}`); }
+    const reader = response.body?.getReader();
+    if (!reader) { response.release?.(); throw new UpdaterError('GitHub 发布列表没有内容'); }
+    const parts = [];
+    let size = 0;
     try {
-      const response = await attempt(() => request(LATEST_URL, { method: 'GET' }, limits.check));
-      const status = response.status;
-      const location = response.headers.get('location');
-      await discard(response);
-      // Any answer that does not name a release of this repository means there is none yet.
-      if (status >= 400 && status !== 404) throw new UpdaterError(`GitHub 返回 ${status}`);
-      const tag = REDIRECTS.has(status) && location ? parseTag(new URL(location, LATEST_URL)) : null;
-      if (tag === null) return checkResult({});
-      const version = tag.replace(/^v/, '');
-      const hasUpdate = compareVersions(version, manifest.version) > 0;
-      const result = { latestVersion: version, latestTag: tag, hasUpdate, releaseUrl: `${RELEASES_URL}/tag/${encodeURIComponent(tag)}` };
-      if (!hasUpdate) return checkResult(result);
-      result.tgzUrl = assetUrl(tag);
-      try { result.tgzAvailable = await head(result.tgzUrl) === 200; }
-      catch { /* the release is still reported; only its package is marked unavailable */ }
-      return checkResult(result);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_JSON) { await reader.cancel().catch(() => {}); throw new UpdaterError('GitHub 发布列表超过大小上限'); }
+        parts.push(value);
+      }
+    } finally { response.release?.(); }
+    try { return JSON.parse(Buffer.concat(parts).toString('utf8')); }
+    catch { throw new UpdaterError('GitHub 发布列表不是有效的 JSON'); }
+  }
+  /**
+   * The highest release the Beta channel may offer, read from the repository's releases API: stable
+   * releases and `x.y.z-beta.N` prereleases together, so a stable release outranks its own betas.
+   * One deadline covers every page; a `next` link that names anything but this API is not followed,
+   * and what the pages already read stands.
+   */
+  async function betaTag() {
+    const deadline = Date.now() + limits.check;
+    let url = API_URL, best = null;
+    for (let page = 0; page < MAX_PAGES && url; page++) {
+      const target = apiUrl(url);
+      if (!target) break;
+      const left = deadline - Date.now();
+      if (left <= 0) throw new UpdaterError('网络请求超时，请重试');
+      const response = await attempt(() => request(target.href, { method: 'GET',
+        headers: { accept: 'application/vnd.github+json', 'user-agent': PLUGIN_NAME } }, left));
+      const link = response.headers.get('link');
+      const releases = await readJson(response);
+      if (!Array.isArray(releases)) throw new UpdaterError('GitHub 发布列表格式无效');
+      for (const release of releases) {
+        const tag = offered(release);
+        if (tag !== null && (best === null || compareVersions(tag, best) > 0)) best = tag;
+      }
+      url = /<([^>]+)>\s*;\s*rel="next"/.exec(link ?? '')?.[1] ?? null;
+    }
+    return best;
+  }
+  /** What a check says about `tag`: its version, its page and, when it is newer, its package. */
+  async function checkTag(tag) {
+    const version = tag.replace(/^v/, '');
+    const hasUpdate = compareVersions(version, manifest.version) > 0;
+    const result = { latestVersion: version, latestTag: tag, hasUpdate, releaseUrl: `${RELEASES_URL}/tag/${encodeURIComponent(tag)}` };
+    if (!hasUpdate) return checkResult(result);
+    result.tgzUrl = assetUrl(tag);
+    try { result.tgzAvailable = await head(result.tgzUrl) === 200; }
+    catch { /* the release is still reported; only its package is marked unavailable */ }
+    return checkResult(result);
+  }
+  async function runCheck(beta) {
+    try {
+      const tag = beta ? await betaTag() : await stableTag();
+      return tag === null ? checkResult({}) : await checkTag(tag);
     } catch (error) {
       return checkResult({ error: messageOf(error) });
     }
@@ -472,8 +598,16 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     const cached = state.check;
     if (data.force !== true && cached && cached.error === null && now() - cached.checkedAt < CHECK_TTL) return Promise.resolve(cached);
     if (checking) return checking;
-    checking = runCheck().then(result => { state.check = result; return result; });
-    return checking.finally(() => { checking = null; });
+    checking = (async () => {
+      let beta = state.beta;
+      for (;;) {
+        const result = await runCheck(beta);
+        // A channel switched while the lookup ran is not answered from the other one: look again.
+        if (state.beta === beta) { state.check = result; return result; }
+        beta = state.beta;
+      }
+    })().finally(() => { checking = null; });
+    return checking;
   }
 
   function cachePath(version) { return join(updatesDir, `${PLUGIN_NAME}-${version}.tgz`); }
@@ -585,6 +719,10 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     if (data == null || typeof data !== 'object' || Array.isArray(data)) throw new CampusInputError('更新参数无效');
     for (const key of Object.keys(data)) if (key !== 'targetVersion') throw new CampusInputError('更新参数无效');
     const target = data.targetVersion === undefined ? null : requestedVersion(data.targetVersion);
+    // A prerelease is installable only on the Beta channel, and only the Beta naming the channel offers.
+    if (target !== null && prereleaseOf(target) && !(state.beta && BETA_TAG.test(target))) {
+      throw new CampusInputError(state.beta ? '目标版本不是 Beta 版本' : '未启用 Beta，无法安装预发行版本');
+    }
     if (applying) {
       if (applying.target !== target) throw new CampusInputError('已有更新正在进行，请稍候');
       return applying.promise;
@@ -793,8 +931,11 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     const job = state.job;
     const obsolete = job?.toVersion && (compareVersions(job.toVersion, manifest.version) < 0
       || (job.toVersion === manifest.version && job.state !== 'updated_hot'));
+    // A manual fallback to a Beta package is not shown once Beta is off, so nothing points at that package.
+    const offChannel = job?.state === 'fallback_manual' && !state.beta && typeof job.toVersion === 'string' && prereleaseOf(job.toVersion);
     return { name: PLUGIN_NAME, version: manifest.version, repositoryUrl: REPOSITORY_URL, releasesUrl: RELEASES_URL,
-      installSource: installSource(), ...capability(), latestCheck: state.check, updateJob: obsolete ? null : job };
+      installSource: installSource(), ...capability(), betaEnabled: state.beta, latestCheck: state.check,
+      updateJob: obsolete || offChannel ? null : job };
   }
-  return { info, checkUpdate, applyUpdate };
+  return { info, setBeta, checkUpdate, applyUpdate };
 }

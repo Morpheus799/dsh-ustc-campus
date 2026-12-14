@@ -9,9 +9,9 @@ import {
   SCHOOL_CAS_LOGIN_URL,
   SCHOOL_LOGIN_URL,
   SCHOOL_PROFILE_DIR,
-  SCHOOL_SOURCE,
   SCHOOL_STATUS_FILE
 } from '../src/school.mjs';
+import { SCHOOL_SOURCE } from '../src/school-url.mjs';
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 import { SCHOOL_BROWSERS_DIR } from '../src/school-browser.mjs';
 
@@ -2585,6 +2585,25 @@ test('prepareReplacement refuses while a launch, a sign-in window or an operatio
   }
 });
 
+test('resuming after a different login retires old data before exposing the new owner', async t => {
+  const dir = tempDir(t);
+  const changes = [];
+  const school = createSchool({ dir, launcher: makeLauncher({ context: () => fakeContext({ request: mockRequest() }) }),
+    invalidateAccountData: () => changes.push('invalidate'), onAccountVerified: key => changes.push(key) });
+  t.after(() => school.close());
+  assert.equal((await school.summary()).state, 'connected');
+  const firstOwner = school.feedAccountKey();
+  assert.ok(firstOwner);
+  assert.equal(changes.at(-1), firstOwner);
+  const resume = await school.prepareReplacement();
+  const file = join(dir, SCHOOL_STATUS_FILE);
+  const secondOwner = 'b'.repeat(64);
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), accountKey: secondOwner }));
+  changes.length = 0;
+  resume();
+  assert.deepEqual(changes, ['invalidate', secondOwner]);
+  assert.equal(school.feedAccountKey(), secondOwner);
+});
 test('prepareReplacement releases the profile for the next copy and makes this copy usable again', { timeout: 4000 }, async t => {
   const { dir, school, launcher, first } = await connectedSchool(t);
   const statusBefore = readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8');

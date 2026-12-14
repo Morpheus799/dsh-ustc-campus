@@ -6,6 +6,10 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v0.6.0 — 未发布
+
+- **更新通道**：点校园页右上角 `(i)`，可在「尝鲜版」和「稳定版」之间切换。默认使用稳定版；尝鲜版会同时检查 Beta 和正式版，由你决定是否安装。切回稳定版不会降级。由宿主统一更新时不显示此选项。
+
 ## v0.5.2 — 2026-12-14
 
 - **更新提示**：不再把历史热更新记录显示成正在刷新。本机版本高于 GitHub 最新发布版时分别标明两个版本。

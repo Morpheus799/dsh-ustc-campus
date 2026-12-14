@@ -5,8 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { DAY, shDate } from './calendar.mjs';
 import { sanitizeText } from './public-fetch.mjs';
-import { CampusInputError } from './state.mjs';
-import { classifyError, makeFault } from './faults.mjs';
+import { CampusInputError, classifyError, makeFault } from './faults.mjs';
 import {
   createNotifAiUpstream, normalizeNotice, noticeContent, NOTIFAI_CONTENT_TYPES, sourceGroup, sourceKey, upstreamTime,
   UpstreamError, validNoticeId

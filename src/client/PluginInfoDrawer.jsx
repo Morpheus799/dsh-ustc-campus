@@ -22,11 +22,13 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
   const drawerRef = useRef(null);
   const mountedRef = useRef(true);
   const pollTimerRef = useRef(null);
+  const checkId = useRef(0);
 
   const [info, setInfo] = useState(null);
   const [check, setCheck] = useState(null);
   const [job, setJob] = useState(null);
   const [checking, setChecking] = useState(false);
+  const [savingBeta, setSavingBeta] = useState(false);
   const [applying, setApplying] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [errorFault, setErrorFault] = useState(null);
@@ -60,8 +62,9 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
         if (res?.latestCheck) setCheck(res.latestCheck);
         // A completed hot update only needs a refresh in the window that initiated it.
         if (res?.updateJob && res.updateJob.state !== 'updated_hot') setJob(res.updateJob);
+        const id = ++checkId.current;
         return campusApi('plugin-check-update', { force: false }, controller.signal).then((next) => {
-          if (!controller.signal.aborted && mountedRef.current) setCheck(next);
+          if (!controller.signal.aborted && mountedRef.current && checkId.current === id) setCheck(next);
         });
       })
       .catch(() => { /* ignore silent update check error */ });
@@ -141,25 +144,34 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
     pollTimerRef.current = setTimeout(tick, POLL_INTERVAL_MS);
   }, [scheduleHotReload, stopPolling]);
 
-  const handleCheckUpdate = async () => {
+  const handleCheckUpdate = async (betaEnabled) => {
+    const id = ++checkId.current;
+    const active = () => mountedRef.current && id === checkId.current;
     setChecking(true);
     setErrorMsg('');
     setErrorFault(null);
     try {
-      const next = await campusApi('plugin-check-update', { force: true });
-      if (!mountedRef.current) return;
-      setCheck(next);
-      if (next?.error) {
-        setErrorMsg(next.error);
-        setErrorFault(faultOf(next));
+      if (betaEnabled !== undefined) {
+        setSavingBeta(true);
+        const updated = await campusApi('plugin-set-beta', { enabled: betaEnabled });
+        if (!active()) return;
+        setInfo(updated);
+        setJob(updated.updateJob?.state === 'updated_hot' ? null : updated.updateJob);
+        setCheck(null);
+        setSavingBeta(false);
       }
+      const next = await campusApi('plugin-check-update', { force: true });
+      if (active()) setCheck(next);
     } catch (err) {
-      if (mountedRef.current) {
+      if (active()) {
         setErrorMsg(err.message);
         setErrorFault(faultOf(err));
       }
     } finally {
-      if (mountedRef.current) setChecking(false);
+      if (active()) {
+        setSavingBeta(false);
+        setChecking(false);
+      }
     }
   };
 
@@ -262,10 +274,28 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
           </div>
         </div>
 
+        {info && info.selfUpdate !== false ? (
+          <div className="uc-account-row uc-account-row--spread">
+            <span id={`${drawerId}-channel`}>更新通道</span>
+            <div className="uc-update-channel" role="radiogroup" aria-labelledby={`${drawerId}-channel`}>
+              <label>
+                <input type="radio" name={`${drawerId}-channel`} value="beta" checked={info.betaEnabled === true}
+                  disabled={applying} aria-disabled={savingBeta} onChange={() => !savingBeta && void handleCheckUpdate(true)} />
+                <span>尝鲜版</span>
+              </label>
+              <label>
+                <input type="radio" name={`${drawerId}-channel`} value="stable" checked={!info.betaEnabled}
+                  disabled={applying} aria-disabled={savingBeta} onChange={() => !savingBeta && void handleCheckUpdate(false)} />
+                <span>稳定版</span>
+              </label>
+            </div>
+          </div>
+        ) : null}
+
         {check && !check.error ? (
           <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="uc-account-row uc-account-row--spread">
-              <span>
+              <span role="status">
                 {hasUpdate ? `发现新版本 v${check.latestVersion}`
                   : !check.latestVersion ? '暂无新版本'
                     : check.latestVersion === versionText ? '已是最新版本'
@@ -369,7 +399,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
             <MdButton
               variant="filled"
               size="sm"
-              disabled={applying}
+              disabled={applying || checking}
               onClick={() => void handleApplyUpdate()}
             >
               {applying ? '更新中…' : '立即更新'}

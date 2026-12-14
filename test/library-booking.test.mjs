@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createLibraryBooking, LIBRARY_BOOKING_STATES } from '../src/library-booking.mjs';
+import { createAccountLifecycle } from '../src/account-lifecycle.mjs';
+import { createLibraryApprovals } from '../src/library-approvals.mjs';
 
 const ORIGIN = 'https://ic.lib.ustc.edu.cn';
 const ENTRY = `${ORIGIN}/`;
@@ -283,6 +285,22 @@ test('prepare freezes an exact plan without writing and exposes no private field
   assert.notEqual(second.planId, output.planId);
   const changed = await booking.prepare(input({ title: '另一场讨论' }));
   assert.notEqual(changed.digest, output.digest);
+});
+
+test('changing accounts while a west booking waits for confirmation prevents the write', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const { booking, calls } = bookingFor(server());
+  const account = createAccountLifecycle({ clearDrafts: () => approvals.clear(), clearPersonalData() {} });
+  const approvals = createLibraryApprovals({ libraryBooking: booking, account, refresh: () => assert.fail('unexpected refresh') });
+  const { planId } = await approvals.prepare(input());
+  const result = await approvals.confirm({ planId }, async (_kind, _text, signal) => {
+    account.invalidate();
+    assert.equal(signal.aborted, true);
+    return 'approved';
+  }, new AbortController().signal);
+  assert.equal(result.state, 'expired');
+  assert.equal(posts(calls).length, 0);
+  assert.equal((await approvals.status({ planId })).state, 'expired');
 });
 
 test('invalid booking arguments are rejected before any school access', async () => {

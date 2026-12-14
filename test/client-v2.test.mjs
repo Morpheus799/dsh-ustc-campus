@@ -1110,6 +1110,36 @@ test('reopening the drawer never replays completed updates or mislabels older re
   }
 });
 
+test('leaving Beta discards a slow preview offer and preserves the installed version', async () => {
+  const r = createHookRunner();
+  const preview = Promise.withResolvers();
+  const version = '0.6.0-beta.1';
+  let betaEnabled = true;
+  const { PluginInfoDrawer } = runBundled(await bundleClientModule('src/client/PluginInfoDrawer.jsx'), r.react, {
+    fetch: async (_, init) => {
+      const { op, data } = JSON.parse(init.body);
+      if (op === 'plugin-set-beta') betaEnabled = data.enabled;
+      const value = op !== 'plugin-check-update' ? { version, betaEnabled } : betaEnabled
+        ? await preview.promise : { latestVersion: '0.5.2', hasUpdate: false };
+      return { ok: true, status: 200, json: async () => ({ value }) };
+    }
+  });
+  r.mount(PluginInfoDrawer, {});
+  await r.flushEffects();
+  await r.settle();
+  const channel = value => r.find(r.render(PluginInfoDrawer, {}), n => n.props?.type === 'radio' && n.props.value === value)[0];
+  assert.equal(channel('beta').props.checked, true);
+  channel('stable').props.onChange();
+  await r.settle();
+  preview.resolve({ latestVersion: '0.6.0-beta.2', hasUpdate: true, tgzAvailable: true });
+  await r.settle();
+  assert.equal(channel('stable').props.checked, true);
+  assert.equal(channel('beta').props.checked, false);
+  const text = r.textOf(r.render(PluginInfoDrawer, {}));
+  assert.match(text, /当前版本 v0\.6\.0-beta\.1/);
+  assert.match(text, /v0\.5\.2，当前版本更高/);
+  assert.doesNotMatch(text, /立即更新|beta\.2/);
+});
 test('managed drawer never asks for a release or shows self-update controls', async () => {
   const r = createHookRunner();
   const ops = [];
@@ -1124,7 +1154,7 @@ test('managed drawer never asks for a release or shows self-update controls', as
   await r.settle();
   const text = r.textOf(r.render(PluginInfoDrawer, {}));
   assert.match(text, /宿主统一更新/);
-  assert.doesNotMatch(text, /检查更新|立即更新/);
+  assert.doesNotMatch(text, /检查更新|立即更新|更新通道|尝鲜版/);
   assert.deepEqual(ops, ['plugin-info']);
 });
 

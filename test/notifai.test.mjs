@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as tick } from 'node:timers/promises';
 import test from 'node:test';
 import { createNotifAi } from '../src/notifai.mjs';
-import { openCampus, CampusInputError } from '../src/state.mjs';
+import { openCampus } from '../src/state.mjs';
+import { CampusInputError } from '../src/faults.mjs';
 
 const NOW = Date.parse('2026-12-07T18:00:00Z'); // Dec 8 in Beijing
 const sources = [{ id: 'teach', name: '教务处', group: '校级部门', noticeCount: 14 }];

@@ -20,12 +20,11 @@ import { fileURLToPath } from 'node:url';
 
 import { DAY, localMidnight, shDate } from './calendar.mjs';
 import { safeHttpUrl, sanitizeText } from './public-fetch.mjs';
-import { CampusInputError } from './state.mjs';
 import { queries } from './planning.mjs';
 import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
-import { classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
+import { CampusInputError, classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
 import { libraryPlanLink } from './result-links.mjs';
 import {
   ITEM_KINDS,

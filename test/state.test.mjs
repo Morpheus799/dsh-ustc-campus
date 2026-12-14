@@ -122,7 +122,7 @@ test('queryFeed records explicit search topics without persisting query text and
   const topic = campus.feedProfile().topics.find((entry) => entry.id === 'activity_club');
   assert.ok(topic.sourceLabels.includes('资讯反馈'));
 
-  campus.setFeedAccount('local-account');
+  campus.setAccountOwner('local-account');
   campus.syncYouthRegistrationSnapshot({
     accountKey: 'local-account',
     items: [{ itemId: 'music-1', title: '古琴专场音乐会', start: now() + 2 * 24 * 60 * 60_000 }],
@@ -186,20 +186,24 @@ test('hiding a school occurrence is scoped to the account that hid it', t => {
   const trusted = { schoolEntries, includeSchool: true };
   const titles = () => campus.agenda(range, { schoolEntries }).entries.map(entry => entry.title);
 
-  campus.setFeedAccount('account-a');
+  campus.setAccountOwner('account-a');
   assert.deepEqual(titles(), ['共享课程']);
   assert.equal(campus.mutateItem({ action: 'remove', id: 'school_shared', date: '2026-12-04' }, trusted).status,
     'hidden_imported');
   assert.deepEqual(titles(), []);
   assert.equal(campus.findItems({ id: 'school_shared' }, trusted).hidden.length, 1);
 
-  campus.setFeedAccount('account-b');
+  campus.setAccountOwner('account-b');
   assert.deepEqual(titles(), ['共享课程'], 'another account still sees the same school row');
   assert.deepEqual(campus.findItems({ id: 'school_shared' }, trusted).hidden, []);
+  const late = campus.syncYouthRegistrationSnapshot({ accountKey: 'account-a', complete: true,
+    items: [{ itemId: 'old-owner', title: '晚到的活动' }], readAt: Date.now() });
+  assert.equal(late.status, 'stale');
+  assert.equal(campus.feedProfile().registeredActivities, 0);
   assert.throws(() => campus.mutateItem({ action: 'restore', id: 'school_shared', date: '2026-12-04' }, trusted),
     /找不到可恢复的日程/);
 
-  campus.setFeedAccount('account-a');
+  campus.setAccountOwner('account-a');
   assert.deepEqual(titles(), []);
   assert.equal(campus.mutateItem({ action: 'restore', id: 'school_shared', date: '2026-12-04' }, trusted).status,
     'restored');

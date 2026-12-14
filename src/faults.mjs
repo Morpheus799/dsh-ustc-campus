@@ -4,6 +4,8 @@
  * labels — never upstream messages, URLs, credentials, or user arguments.
  */
 
+export class CampusInputError extends Error {}
+
 export const FAULT_CATEGORIES = Object.freeze([
   'timeout',
   'network',

@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareVersions, createUpdater, inspectTgz } from '../src/updater.mjs';
-import { CampusInputError } from '../src/state.mjs';
+import { CampusInputError } from '../src/faults.mjs';
 
 const CURRENT = '0.3.8';
 const LATEST = 'https://github.com/TwinJades/dsh-ustc-campus/releases/latest';
@@ -651,4 +651,259 @@ test('a refused removal leaves the old plugin running and resumes it', async t =
   assert.equal(fake.installed.version, CURRENT);
   assert.equal(resumed, 1);
   assert.equal(updater.info().updateJob.state, 'fallback_manual');
+});
+
+const API = 'https://api.github.com/repos/TwinJades/dsh-ustc-campus/releases?per_page=30';
+const rel = (tag_name, extra = {}) => ({ tag_name, draft: false, prerelease: false, ...extra });
+/**
+ * A fetch that serves the repository's releases API from `pages` (one page per request, `next` naming
+ * the following one), `releases/latest` as stable v9.9.9, and packages from `bytes`.
+ */
+function betaKit(t, { pages = [], bytes, head = 200, timeouts } = {}) {
+  const requests = [];
+  const fetch = async (url, options) => {
+    requests.push({ url, method: options.method });
+    if (url === LATEST) return new Response(null, { status: 302, headers: { location: `${TAG_URL}v9.9.9` } });
+    if (options.method === 'HEAD') return new Response(null, { status: head });
+    if (url.startsWith('https://api.github.com/')) {
+      const page = pages.find(item => (item.url ?? API) === url);
+      if (!page) return new Response('[]', { status: 200 });
+      return new Response(page.body ?? JSON.stringify(page.releases ?? []), { status: page.status ?? 200,
+        headers: page.next ? { link: `<${page.next}>; rel="next"` } : {} });
+    }
+    return new Response(bytes ?? null, { status: 200 });
+  };
+  return { ...setup(t, { fetch, timeouts }), requests };
+}
+const apiRequests = requests => requests.filter(request => request.url.startsWith('https://api.github.com/'));
+
+test('the stable channel offers nothing when releases/latest names a prerelease or an unversioned tag', async t => {
+  for (const latest of ['v9.9.9-beta.1', 'v9.9.9-rc.1', 'nightly', 'v01.2.3']) {
+    const { updater, requests } = setup(t, { latest });
+    const check = await updater.checkUpdate({ force: true });
+    assert.equal(check.error, null);
+    assert.equal(check.hasUpdate, false);
+    assert.equal(check.latestVersion, null);
+    assert.equal(check.tgzUrl, null);
+    assert.equal(check.releaseUrl, 'https://github.com/TwinJades/dsh-ustc-campus/releases');
+    // The tag is refused before any package is looked up.
+    assert.deepEqual(requests.map(request => request.method), ['GET']);
+  }
+});
+
+test('Beta offers the highest stable or beta.N release and ignores drafts and other prereleases', async t => {
+  const kit = betaKit(t, { pages: [{ releases: [
+    rel('v9.9.9-beta.2', { prerelease: true }), rel('v9.9.9-beta.10', { prerelease: true }), rel('v9.9.9-beta.3', { prerelease: true }),
+    rel('v9.9.9-alpha.1', { prerelease: true }), rel('v9.9.9-rc.1', { prerelease: true }), rel('v9.9.9-beta.1'),
+    rel('v9.9.9-beta.1.2', { prerelease: true }), rel('v9.10.0-beta.1', { prerelease: true, draft: true }), rel('v10.0.0', { draft: true }),
+    rel('nightly', { prerelease: true }), rel('v9.9.9'),
+  ] }] });
+  kit.updater.setBeta({ enabled: true });
+  const check = await kit.updater.checkUpdate({ force: true });
+  // A stable release outranks its own betas.
+  assert.equal(check.latestVersion, '9.9.9');
+  assert.equal(check.latestTag, 'v9.9.9');
+  assert.equal(check.hasUpdate, true);
+  assert.equal(check.releaseUrl, `${TAG_URL}v9.9.9`);
+  assert.equal(check.tgzUrl, ASSET('9.9.9'));
+  assert.equal(check.tgzAvailable, true);
+  assert.equal(check.error, null);
+  assert.deepEqual(apiRequests(kit.requests).map(request => request.url), [API]);
+});
+
+test('Beta picks a beta above the newest stable and installs it through the same package checks', async t => {
+  const bytes = tgz('9.9.9-beta.2');
+  const kit = betaKit(t, { pages: [{ releases: [rel('v9.9.9-beta.2', { prerelease: true }), rel('v9.9.8')] }], bytes });
+  kit.updater.setBeta({ enabled: true });
+  const job = await kit.updater.applyUpdate();
+  assert.equal(job.state, 'fallback_manual');
+  assert.equal(job.toVersion, '9.9.9-beta.2');
+  assert.equal(job.localTgzPath, join(kit.dir, 'updates', 'dsh-ustc-campus-9.9.9-beta.2.tgz'));
+  assert.deepEqual((await inspectTgz(job.localTgzPath, '9.9.9-beta.2')).version, '9.9.9-beta.2');
+
+  // A package whose version is not the one the channel named is refused and leaves nothing behind.
+  const wrong = betaKit(t, { pages: [{ releases: [rel('v9.9.9-beta.2', { prerelease: true })] }], bytes: tgz('9.9.9-beta.1') });
+  wrong.updater.setBeta({ enabled: true });
+  const failed = await wrong.updater.applyUpdate();
+  assert.equal(failed.state, 'failed');
+  assert.match(failed.message, /与目标版本不符/);
+  assert.deepEqual(readdirSync(join(wrong.dir, 'updates')), ['last-update.json']);
+});
+
+test('the Beta list is read page by page, from this API only, and for a bounded number of pages', async t => {
+  const paged = betaKit(t, { pages: [
+    { releases: [rel('v9.9.9-beta.1', { prerelease: true })], next: `${API}&page=2` },
+    { url: `${API}&page=2`, releases: [rel('v9.9.9-beta.2', { prerelease: true })] },
+  ] });
+  paged.updater.setBeta({ enabled: true });
+  assert.equal((await paged.updater.checkUpdate({ force: true })).latestVersion, '9.9.9-beta.2');
+  assert.equal(apiRequests(paged.requests).length, 2);
+
+  // A `next` link to another host, repository or path is not followed; what was read stands.
+  for (const next of ['https://evil.example.com/repos/TwinJades/dsh-ustc-campus/releases?page=2',
+    'https://api.github.com/repos/SomeoneElse/other/releases?page=2', 'http://api.github.com/repos/TwinJades/dsh-ustc-campus/releases?page=2',
+    'https://api.github.com/repos/TwinJades/dsh-ustc-campus/releases/1']) {
+    const foreign = betaKit(t, { pages: [{ releases: [rel('v9.9.9-beta.1', { prerelease: true })], next }] });
+    foreign.updater.setBeta({ enabled: true });
+    const check = await foreign.updater.checkUpdate({ force: true });
+    assert.equal(check.error, null);
+    assert.equal(check.latestVersion, '9.9.9-beta.1');
+    assert.equal(apiRequests(foreign.requests).length, 1);
+  }
+
+  // Pages beyond the fifth are never requested, so the newest beta on a later page is not offered.
+  const many = betaKit(t, { pages: Array.from({ length: 6 }, (_, index) => ({
+    url: index ? `${API}&page=${index + 1}` : API, next: `${API}&page=${index + 2}`,
+    releases: index === 4 ? [rel('v9.9.9-beta.5', { prerelease: true })] : index === 5 ? [rel('v9.9.9-beta.6', { prerelease: true })] : [],
+  })) });
+  many.updater.setBeta({ enabled: true });
+  assert.equal((await many.updater.checkUpdate({ force: true })).latestVersion, '9.9.9-beta.5');
+  assert.equal(apiRequests(many.requests).length, 5);
+});
+
+test('an oversized, malformed or unanswered Beta list is reported as a failed check', async t => {
+  const huge = betaKit(t, { pages: [{ body: JSON.stringify([rel('v9.9.9'), { note: 'x'.repeat(1024 * 1024) }]) }] });
+  huge.updater.setBeta({ enabled: true });
+  assert.match((await huge.updater.checkUpdate({ force: true })).error, /超过大小上限/);
+
+  for (const page of [{ body: '{not json' }, { body: JSON.stringify({ message: 'rate limited' }) }, { status: 403, body: '[]' }]) {
+    const kit = betaKit(t, { pages: [page] });
+    kit.updater.setBeta({ enabled: true });
+    const check = await kit.updater.checkUpdate({ force: true });
+    assert.ok(check.error);
+    assert.deepEqual(check.fault, { category: 'update', code: 'update_check_failed', reportable: true });
+    assert.equal(check.hasUpdate, false);
+  }
+
+  // The deadline is the request's own signal: an API that never answers ends the check.
+  let attempts = 0;
+  const stalled = setup(t, { timeouts: { check: 40 }, fetch: (url, options) => {
+    if (!url.startsWith('https://api.github.com/')) return new Response(null, { status: 302, headers: { location: `${TAG_URL}v9.9.9` } });
+    attempts += 1;
+    return new Promise((_, fail) => options.signal.addEventListener('abort', () => fail(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+  } });
+  stalled.updater.setBeta({ enabled: true });
+  const check = await stalled.updater.checkUpdate({ force: true });
+  assert.equal(check.error, 'aborted');
+  assert.equal(check.latestVersion, null);
+  assert.equal(attempts, 2);
+});
+
+test('setBeta persists the preference atomically, reports it and rejects malformed input', t => {
+  const kit = setup(t);
+  assert.equal(kit.updater.info().betaEnabled, false);
+  assert.equal(kit.updater.setBeta({ enabled: true }).betaEnabled, true);
+  assert.deepEqual(JSON.parse(readFileSync(join(kit.dir, 'update-channel.json'), 'utf8')), { betaEnabled: true });
+  assert.deepEqual(readdirSync(kit.dir), ['update-channel.json']);
+  const reopened = createUpdater({ ctx: kit.ctx, dir: kit.dir, manifest, fetch: async () => new Response(null, { status: 200 }), now: () => 1_000_000 });
+  assert.equal(reopened.info().betaEnabled, true);
+  assert.equal(kit.updater.setBeta({ enabled: false }).betaEnabled, false);
+
+  for (const data of [null, [], 'on', {}, { enabled: 'yes' }, { enabled: true, extra: 1 }]) {
+    assert.throws(() => kit.updater.setBeta(data), CampusInputError);
+  }
+  assert.equal(kit.updater.info().betaEnabled, false);
+
+  // Anything but an exact `true` on disk means the stable channel.
+  for (const saved of ['{', 'null', '"true"', JSON.stringify({ betaEnabled: 'true' }), JSON.stringify({ betaEnabled: 1 })]) {
+    writeFileSync(join(kit.dir, 'update-channel.json'), saved);
+    assert.equal(createUpdater({ ctx: kit.ctx, dir: kit.dir, manifest, now: () => 1_000_000 }).info().betaEnabled, false);
+  }
+});
+
+test('a failed preference write changes nothing and leaves no partial file', t => {
+  const kit = setup(t);
+  mkdirSync(join(kit.dir, 'update-channel.json'));
+  assert.throws(() => kit.updater.setBeta({ enabled: true }), error => error.fault?.code === 'storage_error');
+  assert.equal(kit.updater.info().betaEnabled, false);
+  assert.deepEqual(readdirSync(kit.dir), ['update-channel.json']);
+});
+
+test('switching channels drops the other channel\'s check and a check in flight is redone on the new one', async t => {
+  const stable = setup(t);
+  await stable.updater.checkUpdate();
+  assert.equal(stable.updater.info().latestCheck.latestVersion, '9.9.9');
+  stable.updater.setBeta({ enabled: true });
+  assert.equal(stable.updater.info().latestCheck, null);
+
+  // The lookup that was already running for the stable channel does not answer the Beta channel.
+  const gate = deferred();
+  const requests = [];
+  const kit = setup(t, { fetch: async (url, options) => {
+    requests.push(url);
+    if (url === LATEST) { await gate.promise; return new Response(null, { status: 302, headers: { location: `${TAG_URL}v9.9.9` } }); }
+    if (options.method === 'HEAD') return new Response(null, { status: 200 });
+    return new Response(JSON.stringify([rel('v9.9.9-beta.1', { prerelease: true })]), { status: 200 });
+  } });
+  const pending = kit.updater.checkUpdate();
+  kit.updater.setBeta({ enabled: true });
+  gate.resolve();
+  const check = await pending;
+  assert.equal(check.latestVersion, '9.9.9-beta.1');
+  assert.equal(kit.updater.info().latestCheck.latestVersion, '9.9.9-beta.1');
+  assert.ok(requests.includes(API));
+});
+
+test('the channel cannot be switched while an update is installing', async t => {
+  const gate = deferred();
+  const kit = setup(t, { fetch: async (url, options) => {
+    if (options.method === 'HEAD') return new Response(null, { status: 200 });
+    await gate.promise;
+    return new Response(tgz('9.9.9'), { status: 200 });
+  } });
+  const job = kit.updater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.throws(() => kit.updater.setBeta({ enabled: true }), CampusInputError);
+  gate.resolve();
+  assert.equal((await job).state, 'fallback_manual');
+  assert.equal(kit.updater.info().betaEnabled, false);
+});
+
+test('a prerelease is installable only on the Beta channel and only under the Beta naming', async t => {
+  const kit = setup(t, { bytes: tgz('9.9.9-beta.1') });
+  assert.throws(() => kit.updater.applyUpdate({ targetVersion: '9.9.9-beta.1' }), CampusInputError);
+  kit.updater.setBeta({ enabled: true });
+  assert.throws(() => kit.updater.applyUpdate({ targetVersion: '9.9.9-rc.1' }), CampusInputError);
+  const job = await kit.updater.applyUpdate({ targetVersion: '9.9.9-beta.1' });
+  assert.equal(job.state, 'fallback_manual');
+  assert.equal(job.toVersion, '9.9.9-beta.1');
+});
+
+test('switching back to stable looks only at stable releases and never downgrades a Beta already installed', async t => {
+  const requests = [];
+  const fetch = async (url, options) => {
+    requests.push(url);
+    if (url === LATEST) return new Response(null, { status: 302, headers: { location: `${TAG_URL}v9.9.9` } });
+    if (options.method === 'HEAD') return new Response(null, { status: 200 });
+    return new Response(JSON.stringify([rel('v9.9.9-beta.2', { prerelease: true })]), { status: 200 });
+  };
+  const kit = setup(t, { fetch });
+  const updater = createUpdater({ ctx: kit.ctx, dir: kit.dir, manifest: { ...manifest, version: '10.0.0-beta.1' }, fetch, now: () => 1_000_000, pause: async () => {} });
+  updater.setBeta({ enabled: true });
+  assert.equal((await updater.checkUpdate({ force: true })).latestVersion, '9.9.9-beta.2');
+  updater.setBeta({ enabled: false });
+  const check = await updater.checkUpdate({ force: true });
+  assert.equal(check.latestVersion, '9.9.9');
+  assert.equal(check.hasUpdate, false);
+  assert.equal(check.tgzUrl, null);
+  const job = await updater.applyUpdate();
+  assert.equal(job.state, 'failed');
+  assert.match(job.message, /当前已是最新版本/);
+  // The release list is not read on the stable channel, and no package is fetched.
+  assert.equal(requests.filter(url => url.startsWith('https://api.github.com/')).length, 1);
+  assert.equal(requests.filter(url => url.includes('/download/')).length, 0);
+});
+
+test('a manual fallback to a Beta package is no longer offered once Beta is off', async t => {
+  const kit = setup(t, { bytes: tgz('9.9.9-beta.1') });
+  kit.updater.setBeta({ enabled: true });
+  const job = await kit.updater.applyUpdate({ targetVersion: '9.9.9-beta.1' });
+  assert.equal(job.state, 'fallback_manual');
+  assert.equal(kit.updater.info().updateJob.state, 'fallback_manual');
+  kit.updater.setBeta({ enabled: false });
+  assert.equal(kit.updater.info().updateJob, null);
+  // A stable fallback is untouched by the channel.
+  const stable = setup(t, { bytes: tgz('9.9.9') });
+  await stable.updater.applyUpdate({ targetVersion: '9.9.9' });
+  stable.updater.setBeta({ enabled: true });
+  assert.equal(stable.updater.info().updateJob.state, 'fallback_manual');
 });
