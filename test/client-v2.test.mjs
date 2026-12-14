@@ -1110,6 +1110,43 @@ test('reopening the drawer never replays completed updates or mislabels older re
   }
 });
 
+test('channel save failure keeps the previous offer; a later check failure does not undo a successful switch', async () => {
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  for (const betaEnabled of [false, true]) {
+    const r = createHookRunner();
+    let rejectSave = true;
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch: async (_, init) => {
+        const { op, data } = JSON.parse(init.body);
+        const success = value => ({ ok: true, status: 200, json: async () => ({ value }) });
+        const failure = error => ({ ok: false, status: 500, json: async () => ({ error }) });
+        if (op === 'plugin-info') return success({ version: '0.5.2', betaEnabled });
+        if (op === 'plugin-set-beta') return rejectSave ? failure('设置未写入') : success({ version: '0.5.2', betaEnabled: data.enabled });
+        if (data.force) return failure('无法读取新版本');
+        return success({ latestVersion: betaEnabled ? '0.6.0-beta.1' : '0.5.3', hasUpdate: true, tgzAvailable: true });
+      }
+    });
+    r.mount(PluginInfoDrawer, {});
+    await r.flushEffects();
+    await r.settle();
+    const render = () => r.render(PluginInfoDrawer, {});
+    const target = () => r.find(render(), n => n.props?.value === (betaEnabled ? 'stable' : 'beta'))[0];
+    target().props.onChange();
+    await r.settle();
+    assert.equal(target().props.checked, false);
+    const text = r.textOf(render());
+    assert.ok(text.includes(`切换失败，仍使用${betaEnabled ? '尝鲜版' : '稳定版'}。设置未写入`));
+    assert.ok(text.includes(betaEnabled ? 'v0.6.0-beta.1' : 'v0.5.3'));
+    assert.match(text, /立即更新/);
+    rejectSave = false;
+    target().props.onChange();
+    await r.settle();
+    assert.equal(target().props.checked, true);
+    assert.match(r.textOf(render()), /无法读取新版本/);
+    assert.doesNotMatch(r.textOf(render()), /切换失败|立即更新/);
+  }
+});
+
 test('leaving Beta discards a slow preview offer and preserves the installed version', async () => {
   const r = createHookRunner();
   const preview = Promise.withResolvers();

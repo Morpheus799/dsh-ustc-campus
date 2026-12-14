@@ -147,14 +147,16 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
   const handleCheckUpdate = async (betaEnabled) => {
     const id = ++checkId.current;
     const active = () => mountedRef.current && id === checkId.current;
+    let savingChannel = betaEnabled !== undefined;
     setChecking(true);
     setErrorMsg('');
     setErrorFault(null);
     try {
-      if (betaEnabled !== undefined) {
+      if (savingChannel) {
         setSavingBeta(true);
         const updated = await campusApi('plugin-set-beta', { enabled: betaEnabled });
         if (!active()) return;
+        savingChannel = false;
         setInfo(updated);
         setJob(updated.updateJob?.state === 'updated_hot' ? null : updated.updateJob);
         setCheck(null);
@@ -164,7 +166,9 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
       if (active()) setCheck(next);
     } catch (err) {
       if (active()) {
-        setErrorMsg(err.message);
+        setErrorMsg(savingChannel
+          ? `更新通道切换失败，仍使用${info.betaEnabled ? '尝鲜版' : '稳定版'}。${err.message}`
+          : err.message);
         setErrorFault(faultOf(err));
       }
     } finally {
