@@ -5,6 +5,7 @@ import { createAccountLifecycle } from './account-lifecycle.mjs';
 import { createFeedProfile } from './feed-profile.mjs';
 import { createLibraryApprovals } from './library-approvals.mjs';
 import { createSchool } from './school.mjs';
+import { SchoolTotpError } from './school-totp.mjs';
 import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
 import { createYouth, localTime } from './youth.mjs';
@@ -223,6 +224,13 @@ export function apply(ctx, config) {
     }
     if(op==='bb-login') return school.openBlackboardLogin();
     if(op==='school-credentials-save') return school.saveCredentials(data);
+    if(op==='school-totp-import') return school.importTotp(data);
+    if(op==='school-totp-remove') return school.removeTotp();
+    if(op==='school-totp-export') return school.exportTotp();
+    if(op==='school-totp-test') return school.testTotp();
+    if(op==='school-totp-enroll-browser') return school.startTotpEnrollment();
+    if(op==='school-totp-enroll-status') return school.totpEnrollmentStatus();
+    if(op==='school-totp-enroll-cancel') return school.stopTotpEnrollment();
     if(op==='bb-requests') return bbActions.list();
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
@@ -348,7 +356,9 @@ export function apply(ctx, config) {
             ? Response.json({ error: error.message, fault: error.fault }, { status: 502, headers })
             : Response.json({ error: error.message, code: error.code }, { status: 400, headers });
         }
-        if (error instanceof CampusInputError || error instanceof BbTodoError || (error instanceof BbError && !classifyError(error))) return Response.json({ error: error.message }, { status: 400, headers });
+        if (error instanceof CampusInputError || error instanceof BbTodoError || error instanceof SchoolTotpError
+          || ['VAULT_UNAVAILABLE', 'ACCOUNT_REQUIRED', 'TOTP_NOT_FOUND', 'SCHOOL_CLOSED'].includes(error?.code)
+          || (error instanceof BbError && !classifyError(error))) return Response.json({ error: error.message }, { status: 400, headers });
         if (['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED', 'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(error?.code)) {
           return Response.json({ error: error.message, code: error.code }, { status: 409, headers });
         }

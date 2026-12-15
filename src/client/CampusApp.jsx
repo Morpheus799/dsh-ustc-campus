@@ -152,8 +152,12 @@ export function CampusApp({ openFaultDiagnosis }) {
         const prevReason = lastStatusReasonRef.current;
         lastStatusReasonRef.current = status?.reason ?? null;
         setSchoolStatus(status);
-        if (status?.state === 'pending' && status.reason === 'mfa' && prevReason !== 'mfa') {
-          showSnackbar({ message: '学校需要本人验证，请从任务栏打开学校浏览器完成验证。' });
+        if (status?.state === 'pending' && (status.reason === 'mfa' || status.reason === 'otp_failed') && prevReason !== status.reason) {
+          showSnackbar({
+            message: status.reason === 'otp_failed'
+              ? '自动提交动态口令未通过，请打开学校浏览器完成验证或核对动态口令。'
+              : '学校需要二次验证（尚未导入动态口令），请从任务栏打开学校浏览器完成验证。'
+          });
         }
         if (status?.state !== 'pending' && !status?.blackboard?.interactive) {
           stopWatchingPending();

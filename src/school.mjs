@@ -16,7 +16,20 @@ import {
 import {
   createSchoolReader, disposeResponse, faultForStatus, isAgendaRange, iso, responseLocation, responseStatus
 } from './school-read.mjs';
-import { accessError, CAS_HOST, exactLoginUrl, JW_HOST, officialHost, parseUrl } from './school-url.mjs';
+import {
+  CAS_OTP_ENROLL_URL,
+  CAS_OTP_GENERATE_PATH_RE,
+  SchoolTotpError,
+  authenticateCasByApi,
+  completeCasOtpChallenge,
+  createRiskDeviceProfile,
+  encodeOtpMigrationUri,
+  normalizeRiskDeviceProfile,
+  parseGenerateSecretPayload,
+  parseOtpImport,
+  testCasTotp
+} from './school-totp.mjs';
+import { accessError, CAS_HOST, exactLoginUrl, isLoginPath, JW_HOST, officialHost, parseUrl } from './school-url.mjs';
 
 /**
  * Isolated USTC academic-system session.
@@ -46,6 +59,7 @@ import { SCHOOL_ORIGIN, SCHOOL_SOURCE } from './school-url.mjs';
 
 export const SCHOOL_LOGIN_URL = `${SCHOOL_ORIGIN}/home`;
 export const SCHOOL_STATUS_FILE = 'school.json';
+export const SCHOOL_DEVICE_FILE = 'school-device.json';
 export const SCHOOL_PROFILE_DIR = 'school-browser';
 export const SCHOOL_CAS_LOGIN_URL = 'https://id.ustc.edu.cn/cas/login';
 
@@ -54,14 +68,18 @@ const STATUS_STATES = new Set(['connected', 'signed_out', 'expired', 'unavailabl
 const REASONS = new Set([
   'auth', 'auto', 'browser', 'browser_module_failed', 'browser_missing', 'browser_profile_locked',
   'browser_launch_failed', 'browser_page_unavailable', 'closed', 'credentials', 'incomplete', 'incompatible',
-  'logout', 'mfa', 'network', 'origin', 'profile_missing', 'timeout', 'window_closed'
+  'logout', 'mfa', 'network', 'origin', 'otp_failed', 'profile_missing', 'timeout', 'window_closed'
 ]);
+
+function isMfaReason(reason) {
+  return reason === 'mfa' || reason === 'otp_failed';
+}
 
 const CAS_USERNAME_SELECTOR = 'input[placeholder*="学工号"], input[placeholder*="GID"], input[name="username"], input#username';
 const CAS_PASSWORD_SELECTOR = 'input[type="password"]';
 const CAS_SUBMIT_SELECTOR = 'button, input[type="submit"]';
 const CAS_LOGIN_LABEL = /^(?:登录|登\s*录|立即登录|Sign\s*In|Log\s*In)$/i;
-const CAS_BAD_CREDENTIALS = /密码错误|用户名或密码不正确|账号或密码(?:不|错误)|Invalid\s+credentials|incorrect\s+(?:username|password)/i;
+const CAS_BAD_CREDENTIALS = /密码错误|用户名或密码不正确|账号或密码(?:不|错误)|认证信息无效|Invalid\s+credentials|incorrect\s+(?:username|password)/i;
 const CAS_MFA = /二次(?:身份)?验证|动态口令|动态密码|邮箱验证码|手机验证码|请输入验证码|验证码已发送|图形验证码|拖动.{0,6}滑块|slide.{0,12}verify|Trusted\s+email|Email\s+verification|Verification\s+code|one[-\s]time\s+(?:password|code)/i;
 const MAX_USERNAME_CHARS = 512;
 const MAX_PASSWORD_CHARS = 1024;
@@ -92,22 +110,29 @@ function contextUsable(context) {
   }
 }
 
+const NOT_CONNECTED_MESSAGES = {
+  credentials: '学校未接受已保存的凭据，请核对账号或密码。',
+  otp_failed: '学校要求二次验证，自动提交动态口令校验未通过。请核对本机系统时间或重新获取动态口令，也可主动选择「网页手动登录」。',
+  mfa: '学校要求二次验证（当前账号尚未导入动态口令）。请添加动态口令或主动选择「网页手动登录」。',
+  window_closed: '登录验证窗口已关闭，尚未完成统一身份认证。',
+  timeout: '等待统一身份认证超时，请重新登录。'
+};
+
 function messageFor(state, reason, { vault = true } = {}) {
   switch (state) {
     case 'connected':
       return '已连接教务系统，可读取课表摘要。';
     case 'pending':
-      if (reason === 'mfa') return '请从任务栏打开学校浏览器，或点「打开学校验证」，亲自完成二次验证。';
+      if (reason === 'otp_failed') return '学校要求二次验证，已自动提交动态口令但校方校验未通过。请核对本机系统时间或重新获取动态口令，也可从任务栏打开学校浏览器或点「打开学校验证窗口」亲自完成验证。';
+      if (reason === 'mfa') return '学校要求二次验证（当前账号尚未导入动态口令）。请从任务栏打开学校浏览器，或点「打开学校验证窗口」，亲自完成二次验证；也可在下方为该账号添加动态口令。';
       if (reason === 'auto') return '正在使用已保存的凭据重新连接教务系统。';
       return '请在打开的独立浏览器窗口完成统一身份认证。';
     case 'expired':
-      if (reason === 'credentials') return '学校未接受已保存的凭据，请核对账号或密码。';
-      if (reason === 'mfa') return '学校要求二次验证。请主动选择「网页手动登录」。';
+      if (reason in NOT_CONNECTED_MESSAGES) return NOT_CONNECTED_MESSAGES[reason];
       if (!vault) return '教务登录已过期。当前系统没有可用的凭据库，无法自动登录，请选择「网页手动登录」。';
       return '教务登录已过期，请重新登录。';
     case 'signed_out':
-      if (reason === 'credentials') return '学校未接受已保存的凭据，请核对账号或密码。';
-      if (reason === 'mfa') return '学校要求二次验证。请主动选择「网页手动登录」。';
+      if (reason in NOT_CONNECTED_MESSAGES) return NOT_CONNECTED_MESSAGES[reason];
       if (!vault) return '尚未登录教务系统。当前系统没有可用的凭据库，无法保存账号密码，请选择「网页手动登录」。';
       return '尚未登录教务系统。保存账号密码可静默登录，也可主动选择网页登录。';
     case 'unavailable':
@@ -190,11 +215,18 @@ function usableVault(vault) {
 
 const defaultLauncher = (browsersDir) => (dir, options) => launchBrowser(options, dir, browsersDir);
 
-async function launchBlackboardWindow(browsersDir) {
-  const browser = await launchBrowser({ headless: false, timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
-    args: ['--no-first-run', '--no-default-browser-check'] }, null, browsersDir);
+async function launchIsolatedWindow(browsersDir, contextOptions) {
+  const browser = await launchBrowser({
+    headless: false,
+    timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
+    args: ['--no-first-run', '--no-default-browser-check']
+  }, null, browsersDir);
   try {
-    const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const context = await browser.newContext({
+      locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
+      ...contextOptions
+    });
     return { context, close: () => browser.close() };
   } catch (error) {
     await browser.close();
@@ -274,6 +306,47 @@ async function pageBodyText(page, timeout) {
     /* page content is unavailable */
   }
   return '';
+}
+
+async function pageElementText(page, id, timeout) {
+  if (!page || typeof page.locator !== 'function') return '';
+  try {
+    const locator = page.locator(`#${id}`);
+    if ((await locatorCount(locator)) !== 1) return '';
+    const item = typeof locator.first === 'function' ? locator.first() : locator;
+    if (typeof item.textContent === 'function') {
+      const text = await item.textContent({ timeout });
+      if (typeof text === 'string') return text.trim();
+    }
+    if (typeof item.innerText === 'function') {
+      const text = await item.innerText({ timeout });
+      if (typeof text === 'string') return text.trim();
+    }
+  } catch {
+    /* element unavailable */
+  }
+  return '';
+}
+
+async function tryCompleteCasOtpFromPage(page, context, credentials, totp, { timeoutMs, now, allowedOrigins = null } = {}) {
+  if (!totp?.secret || !context?.request || typeof context.request.post !== 'function') return null;
+  const ssoSecond = await pageElementText(page, 'sso-second', timeoutMs);
+  if (ssoSecond !== 'true') return null;
+  const userObjectId = await pageElementText(page, 'user-object-id', timeoutMs);
+  const secondUserId = (await pageElementText(page, 'second-auth-user-id', timeoutMs)) || credentials?.username || '';
+  const execution = await pageElementText(page, 'login-page-flowkey', timeoutMs);
+  if (!userObjectId || !secondUserId || !execution) return null;
+  return completeCasOtpChallenge(context.request, {
+    userObjectId,
+    username: secondUserId,
+    execution,
+    totp,
+    referer: typeof page.url === 'function' ? page.url() : SCHOOL_CAS_LOGIN_URL,
+    trustDevice: true,
+    timeoutMs,
+    now,
+    allowedOrigins
+  });
 }
 
 /**
@@ -424,6 +497,8 @@ export function createSchool({
   launcher = null,
   now = Date.now,
   blackboardLauncher = null,
+  totpEnrollmentLauncher = null,
+  totpTestRequestFactory = null,
   browserInstaller = installManagedChromium,
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
@@ -439,6 +514,9 @@ export function createSchool({
   if (blackboardLauncher != null && typeof blackboardLauncher !== 'function') {
     throw new TypeError('blackboardLauncher must be a function');
   }
+  if (totpEnrollmentLauncher != null && typeof totpEnrollmentLauncher !== 'function') {
+    throw new TypeError('totpEnrollmentLauncher must be a function');
+  }
   if (typeof browserInstaller !== 'function') throw new TypeError('browserInstaller must be a function');
   if (vault != null && !usableVault(vault)) {
     throw new TypeError('vault must provide read, save, remove and exists');
@@ -448,10 +526,14 @@ export function createSchool({
   // A browser downloaded for this plugin never shares a machine-wide directory.
   const browsersDir = join(dir, SCHOOL_BROWSERS_DIR);
   const openSchoolBrowser = launcher ?? defaultLauncher(browsersDir);
-  const openBlackboardWindow = blackboardLauncher ?? (() => launchBlackboardWindow(browsersDir));
+  const openBlackboardWindow = blackboardLauncher ?? (() => launchIsolatedWindow(browsersDir, { serviceWorkers: 'block' }));
+  const openTotpEnrollmentWindow = totpEnrollmentLauncher ?? (() => launchIsolatedWindow(browsersDir, { viewport: { width: 1100, height: 780 } }));
+  const isJwTargetUrl = (url) => url.hostname === JW_HOST && !isLoginPath(url.pathname) && url.pathname !== '/ucas-sso/login';
   const statusPath = join(dir, SCHOOL_STATUS_FILE);
+  const devicePath = join(dir, SCHOOL_DEVICE_FILE);
   const courseKeyPath = join(dir, 'course-color-key');
   let courseKeySeed;
+  let deviceProfile = null;
   const pollMs = Math.max(1, Math.trunc(pollIntervalMs));
   const requestMs = Math.max(1, Math.trunc(requestTimeoutMs));
   const loginMs = Math.max(1, Math.trunc(loginTimeoutMs));
@@ -484,6 +566,8 @@ export function createSchool({
   let autoWanted = false;
   let resumeCheckedAt = -Infinity;
   let manualBlackboard = null;
+  let totpEnrollment = null;
+  let lastTotpEnrollment = { state: 'idle', saved: false, message: '' };
   let loginStartingManual = false;
   let launching = 0;
   let queuedReads = 0;
@@ -568,6 +652,30 @@ export function createSchool({
     try { writeFileSync(courseKeyPath, fresh, { flag: 'wx', mode: 0o600 }); }
     catch { /* still stable for the lifetime of this host */ }
     return (courseKeySeed = fresh);
+  }
+
+  function loadOrCreateDeviceProfile() {
+    if (deviceProfile) return deviceProfile;
+    try {
+      const parsed = normalizeRiskDeviceProfile(JSON.parse(readFileSync(devicePath, 'utf8')));
+      if (parsed) return (deviceProfile = parsed);
+    } catch { /* missing or unreadable device profile */ }
+    const fresh = createRiskDeviceProfile();
+    if (!replacing && !closed) {
+      const temporary = `${devicePath}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(temporary, JSON.stringify(fresh), { mode: 0o600 });
+        renameSync(temporary, devicePath);
+      } catch {
+        try { unlinkSync(temporary); } catch { /* retain in-memory device profile */ }
+      }
+    }
+    return (deviceProfile = fresh);
+  }
+
+  function clearDeviceProfile() {
+    deviceProfile = null;
+    try { unlinkSync(devicePath); } catch { /* already absent */ }
   }
 
   function launchFailureReason(error) {
@@ -667,6 +775,16 @@ export function createSchool({
     return Boolean(credentialsVault && credentialsVault.available !== false);
   }
 
+  function hasTotpVault() {
+    return Boolean(
+      vaultAvailable()
+      && typeof credentialsVault.readTotp === 'function'
+      && typeof credentialsVault.saveTotp === 'function'
+      && typeof credentialsVault.removeTotp === 'function'
+      && typeof credentialsVault.existsTotp === 'function'
+    );
+  }
+
   async function readStoredCredentials() {
     if (!credentialsVault || !vaultAvailable()) return null;
     try {
@@ -681,6 +799,24 @@ export function createSchool({
     try {
       await credentialsVault.remove();
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readStoredTotp() {
+    if (!hasTotpVault()) return null;
+    try {
+      return await credentialsVault.readTotp();
+    } catch {
+      return null;
+    }
+  }
+
+  async function existsStoredTotp() {
+    if (!hasTotpVault()) return false;
+    try {
+      return (await credentialsVault.existsTotp()) === true;
     } catch {
       return false;
     }
@@ -701,13 +837,15 @@ export function createSchool({
     );
   }
 
-  function credentialView({ saved = false } = {}) {
+  function credentialView({ saved = false, totpSaved = false } = {}) {
     const available = vaultAvailable();
     return {
       saved: saved === true && available,
       available,
       enabled: saved === true && available && record?.credentialPause !== true,
-      requiresLogout: saveRequiresLogout()
+      requiresLogout: saveRequiresLogout(),
+      totpSaved: totpSaved === true && hasTotpVault(),
+      totpEnrolling: Boolean(totpEnrollment)
     };
   }
 
@@ -718,18 +856,20 @@ export function createSchool({
     };
   }
 
-  /** Boolean-only summary: never expose the stored account or password. */
+  /** Boolean-only summary: never expose the stored account, password or TOTP secret. */
   async function credentialStatus() {
     if (!credentialsVault || !vaultAvailable()) {
-      return { saved: false, available: false, enabled: false, requiresLogout: false };
+      return { saved: false, available: false, enabled: false, requiresLogout: false, totpSaved: false, totpEnrolling: false };
     }
     let saved = false;
+    let totpSaved = false;
     try {
       saved = (await credentialsVault.exists()) === true;
+      if (hasTotpVault()) totpSaved = (await credentialsVault.existsTotp()) === true;
     } catch {
-      return { saved: false, available: false, enabled: false, requiresLogout: saveRequiresLogout() };
+      return { saved: false, available: false, enabled: false, requiresLogout: saveRequiresLogout(), totpSaved: false, totpEnrolling: Boolean(totpEnrollment) };
     }
-    return credentialView({ saved });
+    return credentialView({ saved, totpSaved });
   }
 
   function ownsCachedData() {
@@ -773,6 +913,7 @@ export function createSchool({
       };
     }
     const sameAccount = Boolean(previous && previous.username === credentials.username);
+    const preservedTotp = sameAccount ? await readStoredTotp() : null;
     if (!sameAccount) {
       changingAccount = true;
       invalidateAccountData();
@@ -787,25 +928,253 @@ export function createSchool({
         persist();
         return {
           saved: false, available: true, enabled: false,
-          requiresLogout: true, reason: 'logout_required'
+          requiresLogout: true, reason: 'logout_required',
+          totpSaved: await existsStoredTotp()
         };
       }
+      if (previous || record?.accountKey) clearDeviceProfile();
       record = { ...emptySignedOutRecord(), credentialPause: true };
       persist();
     }
 
     try {
-      await credentialsVault.save(credentials);
+      await credentialsVault.save(preservedTotp ? { ...credentials, totp: preservedTotp } : credentials);
     } catch (error) {
       const invalid = error?.code === 'invalid-input';
       return { saved: false, available: invalid, enabled: false, requiresLogout: saveRequiresLogout(),
-        reason: invalid ? 'invalid_input' : 'vault_unavailable' };
+        reason: invalid ? 'invalid_input' : 'vault_unavailable',
+        totpSaved: await existsStoredTotp() };
     }
     record = record
       ? { ...record, credentialPause: false, autoFor: null }
       : emptySignedOutRecord();
     persist();
-    return { saved: true, available: true, enabled: true, requiresLogout: false };
+    return { saved: true, available: true, enabled: true, requiresLogout: false, totpSaved: await existsStoredTotp() };
+  }
+
+  function casApiLogin(request, url, credentials, totp, options) {
+    return authenticateCasByApi(request, url, credentials, totp, {
+      timeoutMs: requestMs,
+      now,
+      deviceProfile: loadOrCreateDeviceProfile(),
+      trustDevice: true,
+      badCredentialsRe: CAS_BAD_CREDENTIALS,
+      mfaRe: CAS_MFA,
+      ...options
+    });
+  }
+
+  async function requireTotpVault(vaultMsg, { requireAccount = false, accountMsg = '', checkBusy = false } = {}) {
+    await replacementEnd();
+    if (closed || (checkBusy && replacing)) throw accessError('SCHOOL_CLOSED', '校园会话已关闭。');
+    if (checkBusy && (loggingOut || changingAccount)) {
+      throw accessError('SCHOOL_LOGIN_PENDING', '账号操作正在进行，请稍后再试。');
+    }
+    if (!hasTotpVault()) throw accessError('VAULT_UNAVAILABLE', vaultMsg);
+    if (!requireAccount) return null;
+    const creds = await readStoredCredentials();
+    if (!creds) throw accessError('ACCOUNT_REQUIRED', accountMsg);
+    return creds;
+  }
+
+  async function importTotp(data) {
+    const creds = await requireTotpVault('当前系统没有可用的系统凭据库，无法保存动态口令。', {
+      requireAccount: true,
+      accountMsg: '请先保存学校学号与密码，再为该账号绑定动态口令。'
+    });
+    const raw = typeof data === 'string' ? data : (data?.code ?? data?.input ?? '');
+    const parsed = parseOtpImport(raw);
+    if (!parsed.name) parsed.name = creds.username.slice(0, 64);
+    try {
+      await credentialsVault.saveTotp(parsed);
+    } catch (error) {
+      if (error?.code === 'account-required') throw accessError('ACCOUNT_REQUIRED', '请先保存学校学号与密码，再为该账号绑定动态口令。');
+      if (error?.code === 'invalid-input') throw new SchoolTotpError(error.message, 'invalid_totp');
+      throw accessError('VAULT_UNAVAILABLE', '未能写入系统凭据库，请检查系统凭据服务后重试。');
+    }
+    lastTotpEnrollment = { state: 'idle', saved: true, message: '' };
+    return credentialStatus();
+  }
+
+  async function removeTotp() {
+    await requireTotpVault('当前系统没有可用的系统凭据库，无法删除动态口令。');
+    await stopTotpEnrollment();
+    try {
+      await credentialsVault.removeTotp();
+    } catch {
+      throw accessError('VAULT_UNAVAILABLE', '未能从系统凭据库删除动态口令，请稍后重试。');
+    }
+    lastTotpEnrollment = { state: 'idle', saved: false, message: '' };
+    return credentialStatus();
+  }
+
+  async function exportTotp() {
+    await requireTotpVault('当前系统没有可用的系统凭据库，无法导出动态口令。');
+    let totp;
+    try {
+      totp = await credentialsVault.readTotp();
+    } catch {
+      throw accessError('VAULT_UNAVAILABLE', '无法读取系统凭据库中的动态口令，请稍后重试。');
+    }
+    if (!totp) throw accessError('TOTP_NOT_FOUND', '尚未导入动态口令，无法导出。');
+    if (!totp.name) {
+      const creds = await readStoredCredentials();
+      if (creds?.username) totp = { ...totp, name: creds.username.slice(0, 64) };
+    }
+    return { uri: encodeOtpMigrationUri(totp) };
+  }
+
+  async function testTotp() {
+    const credentials = await requireTotpVault('当前系统没有可用的系统凭据库，无法读取动态口令。', {
+      requireAccount: true,
+      accountMsg: '请先保存学校学号与密码，再测试动态口令。'
+    });
+    const totp = await readStoredTotp();
+    if (!totp) throw accessError('TOTP_NOT_FOUND', '当前账号尚未导入动态口令，无法测试。');
+    return testCasTotp(credentials, totp, {
+      entryUrl: `${SCHOOL_ORIGIN}/ucas-sso/login`,
+      timeoutMs: requestMs,
+      now,
+      ...(typeof totpTestRequestFactory === 'function' ? { requestFactory: totpTestRequestFactory } : {}),
+      isTargetUrl: isJwTargetUrl
+    });
+  }
+
+  function totpEnrollmentStatus() {
+    if (totpEnrollment) {
+      return {
+        state: totpEnrollment.captured ? 'captured' : 'pending',
+        active: true,
+        saved: totpEnrollment.captured,
+        message: totpEnrollment.message
+      };
+    }
+    return { ...lastTotpEnrollment, active: false };
+  }
+
+  async function stopTotpEnrollment() {
+    const session = totpEnrollment;
+    if (!session) return totpEnrollmentStatus();
+    session.stopped = true;
+    await closeQuietly(session.browser);
+    try { await session.task; } catch { /* enrollment settles its own state */ }
+    return totpEnrollmentStatus();
+  }
+
+  async function startTotpEnrollment() {
+    const creds = await requireTotpVault('当前系统没有可用的系统凭据库，无法保存动态口令。', {
+      requireAccount: true,
+      accountMsg: '请先保存学校学号与密码，再通过浏览器为该账号获取动态口令。',
+      checkBusy: true
+    });
+    if (totpEnrollment) {
+      try { await totpEnrollment.page?.bringToFront?.(); } catch { /* closing */ }
+      return totpEnrollmentStatus();
+    }
+    const session = {
+      browser: null,
+      page: null,
+      stopped: false,
+      captured: false,
+      error: '',
+      expectedUsername: creds.username,
+      saving: Promise.resolve(),
+      message: '请在打开的独立浏览器窗口登录统一身份认证，进入动态口令页面后点击「点我获取二维码」并完成验证；获取到动态口令后将自动保存并关闭窗口。'
+    };
+    totpEnrollment = session;
+    const isAlive = () => !closed && !loggingOut && !session.stopped && totpEnrollment === session;
+
+    const attachPageListener = (page) => {
+      if (!page || typeof page.on !== 'function') return;
+      page.on('response', (res) => {
+        const resUrl = parseUrl(typeof res.url === 'function' ? res.url() : res.url);
+        if (!resUrl || resUrl.hostname !== CAS_HOST || responseStatus(res) !== 200) return;
+        if (!CAS_OTP_GENERATE_PATH_RE.test(resUrl.pathname)) return;
+        session.saving = session.saving.then(async () => {
+          if (!isAlive() || session.captured || session.error) return;
+          let body = null;
+          try {
+            body = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
+          } catch {
+            return;
+          }
+          const parsed = parseGenerateSecretPayload(body);
+          if (!parsed || !isAlive()) return;
+          if (parsed.userId && parsed.userId.toLowerCase() !== session.expectedUsername.toLowerCase()) {
+            session.error = '捕获到的动态口令与当前已保存的学校学号不一致，未保存。';
+            session.message = session.error;
+            return;
+          }
+          try {
+            await credentialsVault.saveTotp({ ...parsed, name: parsed.name || session.expectedUsername.slice(0, 64) });
+          } catch (error) {
+            session.error = error?.code === 'account-required'
+              ? '已保存的学校账号已不存在，未能保存动态口令。'
+              : '已读取到动态口令，但写入系统凭据库失败。';
+            session.message = session.error;
+            return;
+          }
+          session.captured = true;
+          session.message = '动态口令已获取并保存到当前账号。';
+        }).catch(() => {});
+      });
+    };
+
+    session.task = (async () => {
+      let finalState = 'closed';
+      let finalMessage = '未捕获到动态口令，浏览器窗口已关闭。';
+      try {
+        session.browser = await openTotpEnrollmentWindow();
+        if (!isAlive()) return;
+        const { context } = session.browser;
+        if (typeof context.on === 'function') {
+          try { context.on('page', attachPageListener); } catch { /* optional */ }
+        }
+        session.page = await pickPage(context);
+        attachPageListener(session.page);
+        if (!isAlive()) return;
+        await session.page.goto(CAS_OTP_ENROLL_URL, { waitUntil: 'domcontentloaded', timeout: requestMs });
+        const end = now() + loginMs;
+        while (isAlive() && now() < end && !session.page.isClosed()) {
+          const current = parseUrl(session.page.url());
+          if (!current || !officialHost(current.hostname)) {
+            finalState = 'error';
+            finalMessage = '浏览器跳转到了非官方站点，已停止获取动态口令。';
+            break;
+          }
+          await session.saving;
+          if (session.captured || session.error) break;
+          await sleep(pollMs);
+        }
+        await session.saving;
+        if (finalState === 'closed') {
+          if (session.captured) {
+            finalState = 'captured';
+            finalMessage = '动态口令已获取并保存到当前账号。';
+          } else if (session.error) {
+            finalState = 'error';
+            finalMessage = session.error;
+          } else if (now() >= end) {
+            finalState = 'error';
+            finalMessage = '等待获取动态口令超时，请重新尝试。';
+          }
+        }
+      } catch (error) {
+        finalState = 'error';
+        finalMessage = messageFor('unavailable', launchFailureReason(error));
+      } finally {
+        await session.saving.catch(() => {});
+        await closeQuietly(session.browser);
+        lastTotpEnrollment = {
+          state: session.stopped && !session.captured ? 'idle' : finalState,
+          saved: session.captured,
+          message: session.stopped && !session.captured ? '' : finalMessage
+        };
+        if (totpEnrollment === session) totpEnrollment = null;
+      }
+    })();
+
+    return totpEnrollmentStatus();
   }
 
   async function forgetCredentials() {
@@ -814,6 +1183,7 @@ export function createSchool({
       ? { ...record, credentialPause: true, autoFor: null }
       : { ...emptySignedOutRecord(), credentialPause: true };
     persist();
+    await stopTotpEnrollment();
     if (activeLogin || loginStarting || autoStarting || verifying) {
       try { await stopLogin(); } catch { /* the login records its own state */ }
     }
@@ -1012,6 +1382,29 @@ export function createSchool({
         liveRef.casReady = true;
         return false;
       }
+      const totp = await readStoredTotp();
+      if (closed || loggingOut || live !== liveRef) {
+        liveRef.casReady = true;
+        return false;
+      }
+      if (typeof liveRef.context.request?.post === 'function') {
+        const apiRes = await casApiLogin(liveRef.context.request, casProbeUrl, credentials, totp, {
+          isTargetUrl: (url) => url.hostname === JW_HOST
+        });
+        if (closed || loggingOut || live !== liveRef) return false;
+        if (apiRes.kind === 'authenticated') {
+          liveRef.casReady = true;
+          liveRef.casRefreshedAt = now();
+          return true;
+        }
+        if (apiRes.kind === 'mfa') {
+          beginCasMfa(liveRef, apiRes.url ?? parseUrl(casProbeUrl), apiRes.otpAttempted ? 'otp_failed' : 'mfa');
+          return false;
+        }
+        if (apiRes.kind === 'credentials' || apiRes.kind === 'origin' || apiRes.kind === 'network') {
+          return false;
+        }
+      }
       if (typeof liveRef.context.newPage !== 'function') {
         liveRef.casReady = true;
         return false;
@@ -1023,6 +1416,7 @@ export function createSchool({
         await page.goto(casProbeUrl, { waitUntil: 'domcontentloaded', timeout: requestMs });
         if (closed || loggingOut || live !== liveRef) return false;
         let submitted = false;
+        let otpTried = false;
         let formMisses = 0;
         const deadline = now() + Math.min(autoMs, 25_000);
         while (!closed && !loggingOut && live === liveRef && !page.isClosed() && now() < deadline) {
@@ -1035,7 +1429,18 @@ export function createSchool({
           }
           const body = await pageBodyText(page);
           if ((submitted || !exactLoginUrl(current) || /图形验证码|滑块/.test(body)) && CAS_MFA.test(body)) {
-            beginCasMfa(liveRef, current);
+            let challengeReason = 'mfa';
+            if (!otpTried && totp) {
+              otpTried = true;
+              const otp = await tryCompleteCasOtpFromPage(page, liveRef.context, credentials, totp, { timeoutMs: requestMs, now });
+              if (closed || loggingOut || live !== liveRef) return false;
+              if (otp?.kind === 'redirect') {
+                await page.goto(otp.location, { waitUntil: 'domcontentloaded', timeout: requestMs });
+                continue;
+              }
+              if (otp !== null) challengeReason = 'otp_failed';
+            }
+            beginCasMfa(liveRef, current, challengeReason);
             return false;
           }
           if (submitted && CAS_BAD_CREDENTIALS.test(body)) {
@@ -1126,8 +1531,10 @@ export function createSchool({
         const remaining = () => Math.max(1, Math.ceil(end - performance.now()));
         page = await blackboardPage(liveRef.context, remaining());
         let credentials;
+        let totp;
         const submitted = new Set();
         const followed = new Set();
+        const otpTried = new Set();
         while (alive() && !page.isClosed() && performance.now() < end) {
           const url = parseUrl(page.url());
           if (!url || !BB_AUTH_ORIGINS.has(url.origin)) break;
@@ -1138,7 +1545,24 @@ export function createSchool({
             const service = url.searchParams.get('service');
             const sent = submitted.has(service);
             const text = await pageBodyText(page, remaining());
-            if (CAS_MFA.test(text) && (sent || /图形验证码|滑块/.test(text))) return 'mfa';
+            if (CAS_MFA.test(text) && (sent || /图形验证码|滑块/.test(text))) {
+              if (!otpTried.has(service)) {
+                otpTried.add(service);
+                totp ??= await readStoredTotp() ?? false;
+                if (totp) {
+                  const otp = await tryCompleteCasOtpFromPage(page, liveRef.context, credentials || null, totp, {
+                    timeoutMs: remaining(),
+                    now,
+                    allowedOrigins: BB_AUTH_ORIGINS
+                  });
+                  if (otp?.kind === 'redirect') {
+                    await page.goto(otp.location, { waitUntil: 'domcontentloaded', timeout: remaining() });
+                    continue;
+                  }
+                }
+              }
+              return 'mfa';
+            }
             if (sent && CAS_BAD_CREDENTIALS.test(text)) return 'credentials';
             if (!sent) {
               if (record?.credentialPause === true || !vaultAvailable()) return 'manual';
@@ -1146,6 +1570,23 @@ export function createSchool({
               if (!credentials) return 'manual';
               const canSubmit = () => alive() && record?.credentialPause !== true && isBlackboardCas(parseUrl(page.url()));
               if (!canSubmit() || performance.now() >= end) break;
+              if (typeof liveRef.context.request?.post === 'function') {
+                totp ??= await readStoredTotp() ?? false;
+                const apiRes = await casApiLogin(liveRef.context.request, url.href, credentials, totp || null, {
+                  timeoutMs: remaining(),
+                  allowedOrigins: BB_AUTH_ORIGINS,
+                  isTargetUrl: (u) => u.origin === BB_ORIGIN && !isBlackboardCas(u)
+                });
+                if (!alive()) break;
+                if (apiRes.kind === 'authenticated') {
+                  submitted.add(service);
+                  await page.goto(apiRes.url?.href || bbPortalUrl, { waitUntil: 'domcontentloaded', timeout: remaining() });
+                  continue;
+                }
+                if (apiRes.kind === 'credentials') return 'credentials';
+                if (apiRes.kind === 'mfa') return 'mfa';
+                if (apiRes.kind === 'origin' || apiRes.kind === 'network') break;
+              }
               const result = await submitOfficialLoginForm(page, credentials, canSubmit, remaining());
               if (result.kind === 'origin' || result.kind === 'unavailable') break;
               if (result.kind === 'submitted') submitted.add(service);
@@ -1239,18 +1680,18 @@ export function createSchool({
     return status();
   }
 
-  async function showChallenge(session, url) {
+  async function showChallenge(session, url, reason = 'mfa') {
     const next = await switchMode(session.context, false);
     if (!next) return;
     session.context = next;
     if (session.stopped) return;
     session.page = await pickPage(next);
     await session.page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: requestMs });
-    session.reason = 'mfa';
+    session.reason = reason === 'otp_failed' ? 'otp_failed' : 'mfa';
     await runLogin(session);
   }
 
-  function beginCasMfa(liveRef, url) {
+  function beginCasMfa(liveRef, url, reason = 'mfa') {
     if (activeLogin || closed || loggingOut || live !== liveRef) return;
     const session = { context: liveRef.context, reason: 'auto', stopped: false };
     activeLogin = session;
@@ -1263,7 +1704,7 @@ export function createSchool({
       return true;
     }).then(async detached => {
       if (!detached) return;
-      try { await showChallenge(session, url); }
+      try { await showChallenge(session, url, reason); }
       catch { if (!closed && !loggingOut && !session.stopped) saveUnavailable('browser'); }
       finally { if (!session.retained) await closeQuietly(session.context); }
     }).finally(() => {
@@ -1322,7 +1763,8 @@ export function createSchool({
       }
       if (closed || loggingOut || session.stopped) return;
       if (last === 'window_closed') {
-        saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
+        const closeReason = isMfaReason(session.reason) ? session.reason : 'window_closed';
+        saveNotConnected(Boolean(record?.connectedAt), closeReason);
       } else if (last === 'network' && networkFailures > 0) {
         saveUnavailable('network');
       } else if (last === 'expired' || last === 'signed_out') {
@@ -1343,10 +1785,48 @@ export function createSchool({
   async function runStoredLogin(session, credentials) {
     const deadline = now() + autoMs;
     let submitted = false;
+    let otpTried = false;
     let last = null;
     let formMisses = 0;
     let unifiedMisses = 0;
     try {
+      const totp = await readStoredTotp();
+      if (closed || loggingOut || session.stopped || record?.credentialPause === true) return;
+      if (typeof session.context.request?.post === 'function') {
+        const apiRes = await casApiLogin(session.context.request, `${SCHOOL_ORIGIN}/ucas-sso/login`, credentials, totp, {
+          isTargetUrl: isJwTargetUrl
+        });
+        if (closed || loggingOut || session.stopped || record?.credentialPause === true) return;
+        if (apiRes.kind === 'authenticated') {
+          const inspected = await serialized(() => reader.inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
+          if (closed || loggingOut || session.stopped || record?.credentialPause === true) return;
+          if (inspected.kind === 'connected') {
+            const saved = saveConnected(inspected);
+            if (saved.state === 'connected') retainSession(session);
+            return;
+          }
+          if (inspected.kind === 'unavailable') {
+            saveUnavailable(inspected.reason ?? 'incompatible');
+            return;
+          }
+        } else if (apiRes.kind === 'credentials') {
+          saveNotConnected(Boolean(record?.connectedAt), 'credentials');
+          return;
+        } else if (apiRes.kind === 'origin') {
+          saveUnavailable('origin');
+          return;
+        } else if (apiRes.kind === 'network') {
+          saveUnavailable('network');
+          return;
+        } else if (apiRes.kind === 'mfa') {
+          return await showChallenge(
+            session,
+            apiRes.url ?? parseUrl(SCHOOL_CAS_LOGIN_URL),
+            apiRes.otpAttempted ? 'otp_failed' : 'mfa'
+          );
+        }
+      }
+
       while (!closed && !loggingOut && !session.stopped
         && record?.credentialPause !== true && now() < deadline) {
         if (session.page.isClosed()) {
@@ -1363,7 +1843,7 @@ export function createSchool({
           saveUnavailable('origin');
           return;
         }
-        if (session.reason !== 'mfa' && (current.hostname === CAS_HOST || submitted && current.hostname !== JW_HOST)) {
+        if (!isMfaReason(session.reason) && (current.hostname === CAS_HOST || submitted && current.hostname !== JW_HOST)) {
           const text = await pageBodyText(session.page);
           if (CAS_BAD_CREDENTIALS.test(text) && submitted) {
             if (closed || loggingOut || session.stopped) return;
@@ -1371,7 +1851,18 @@ export function createSchool({
             return;
           }
           if (CAS_MFA.test(text) && (submitted || !exactLoginUrl(current) || /(?:图形验证码|拖动.{0,6}滑块)/.test(text))) {
-            return await showChallenge(session, current);
+            let challengeReason = 'mfa';
+            if (!otpTried && totp) {
+              otpTried = true;
+              const otp = await tryCompleteCasOtpFromPage(session.page, session.context, credentials, totp, { timeoutMs: requestMs, now });
+              if (closed || loggingOut || session.stopped || record?.credentialPause === true) return;
+              if (otp?.kind === 'redirect') {
+                await session.page.goto(otp.location, { waitUntil: 'domcontentloaded', timeout: requestMs });
+                continue;
+              }
+              if (otp !== null) challengeReason = 'otp_failed';
+            }
+            return await showChallenge(session, current, challengeReason);
           }
         }
         if (current.hostname === JW_HOST) {
@@ -1548,7 +2039,7 @@ export function createSchool({
     if (manualBlackboard && manual) await stopBlackboardLogin();
     if (activeLogin) {
       const session = activeLogin;
-      if (manual && (session.reason === 'mfa' || session.reason === 'auth')) {
+      if (manual && (isMfaReason(session.reason) || session.reason === 'auth')) {
         await session.page?.bringToFront?.();
       }
       return status();
@@ -1781,7 +2272,9 @@ export function createSchool({
       autoWanted = false;
       await stopLogin();
       await stopBlackboardLogin();
+      await stopTotpEnrollment();
       const credentialsRemoved = await removeStoredCredentials();
+      clearDeviceProfile();
       record = record
         ? { ...record, credentialPause: true, autoFor: null }
         : { ...emptySignedOutRecord(), credentialPause: true };
@@ -1820,8 +2313,9 @@ export function createSchool({
   function replacementBlocker() {
     if (loggingOut || savingCredentials || changingAccount) return '账号操作正在进行';
     if (manualBlackboard) return 'Blackboard 验证窗口尚未关闭';
+    if (totpEnrollment) return '动态口令获取窗口尚未关闭';
     if (activeLogin) {
-      if (activeLogin.reason === 'mfa') return '学校登录正在等待本人验证';
+      if (isMfaReason(activeLogin.reason)) return '学校登录正在等待本人验证';
       if (activeLogin.reason === 'auth') return '学校网页登录尚未完成';
       return '学校正在静默登录';
     }
@@ -1859,6 +2353,7 @@ export function createSchool({
     if (!replacing) return;
     replacing = false;
     try {
+      deviceProfile = null;
       const previous = record?.accountKey ?? null;
       // The copy that took over may have persisted a newer status.
       if (!closed) record = loadRecord();
@@ -1880,6 +2375,7 @@ export function createSchool({
     closing = (async () => {
       if (releasing) await Promise.allSettled([releasing]);
       await stopBlackboardLogin();
+      await stopTotpEnrollment();
       await Promise.race([waitForReaders(), sleep(3_000)]);
       const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
       startingContext = null;
@@ -1910,7 +2406,7 @@ export function createSchool({
   }
 
   function currentAccessError() {
-    if (activeLogin?.reason === 'mfa') return accessError('SCHOOL_MFA_REQUIRED', messageFor('pending', 'mfa'));
+    if (isMfaReason(activeLogin?.reason)) return accessError('SCHOOL_MFA_REQUIRED', messageFor('pending', activeLogin.reason));
     if (activeLogin || loginStarting || autoStarting) {
       return accessError('SCHOOL_LOGIN_PENDING', '学校正在连接或等待登录，请完成当前登录后再试。');
     }
@@ -2040,6 +2536,13 @@ export function createSchool({
     saveCredentials,
     forgetCredentials,
     credentialStatus,
+    importTotp,
+    removeTotp,
+    exportTotp,
+    testTotp,
+    startTotpEnrollment,
+    totpEnrollmentStatus,
+    stopTotpEnrollment,
     prepareReplacement,
     close
   };

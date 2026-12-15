@@ -1579,7 +1579,7 @@ dialog.uc-dialog[open][data-stacked="true"]::backdrop {
   border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 
-.uc-account-management .uc-account-danger {
+.uc-account-danger {
   color: var(--md-sys-color-error);
 }
 

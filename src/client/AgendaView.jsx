@@ -629,12 +629,15 @@ export function AgendaView({
   const schoolAlert = useMemo(() => {
     const st = schoolStatus?.state ?? agenda?.accountState;
     if (st === 'pending') {
-      const mfa = schoolStatus?.reason === 'mfa';
+      const otpFailed = schoolStatus?.reason === 'otp_failed';
+      const mfa = schoolStatus?.reason === 'mfa' || otpFailed;
       return {
-        tone: mfa ? 'warning' : 'info',
-        text: mfa
-          ? '学校账号需要本人验证，请在学校浏览器完成验证。'
-          : '正在后台登录学校账号并同步日程…',
+        tone: otpFailed ? 'error' : mfa ? 'warning' : 'info',
+        text: otpFailed
+          ? '自动提交动态口令未通过，请打开学校浏览器完成验证或核对动态口令。'
+          : mfa
+            ? '学校账号需要二次验证（尚未导入动态口令），请在学校浏览器完成验证。'
+            : '正在后台登录学校账号并同步日程…',
         actionLabel: mfa ? '处理验证' : '查看状态'
       };
     }

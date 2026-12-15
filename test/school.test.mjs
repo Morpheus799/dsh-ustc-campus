@@ -2321,7 +2321,9 @@ test('without a usable credential vault the status still offers manual web login
   assert.equal(status.state, 'signed_out');
   assert.match(status.message, /没有可用的凭据库/);
   assert.match(status.message, /手动登录/);
-  assert.deepEqual(await school.credentialStatus(), { saved: false, available: false, enabled: false, requiresLogout: false });
+  assert.deepEqual(await school.credentialStatus(), {
+    saved: false, available: false, enabled: false, requiresLogout: false, totpSaved: false, totpEnrolling: false
+  });
 
   const manual = await school.login({ manual: true });
   assert.equal(manual.state, 'pending');
